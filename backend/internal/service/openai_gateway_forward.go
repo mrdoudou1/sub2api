@@ -237,6 +237,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body, startTime)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
+	if account.IsOpenAIApiKey() && !compactPath && !responsesLite && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP {
+		// Only native HTTP Responses reaches this point. Do not send the field to
+		// protocol bridges or change the client's original routing affinity.
+		upstreamModel := resolveOpenAIAccountUpstreamModelForRequest(account, reqModel, false)
+		if updated, key := addOpenAIResponsesCacheFallback(c, body, upstreamModel, apiKeyID); key != "" {
+			body, originalBody = updated, updated
+			requestView = newOpenAIRequestView(updated)
+			promptCacheKey = key
+		}
+	}
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
 		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
 		if reasoningErr != nil {
