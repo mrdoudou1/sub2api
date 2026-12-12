@@ -163,6 +163,8 @@ export default {
 
   // Navigation
   nav: {
+    aiChat: 'AI Chat',
+    aiStudio: 'Image & Video',
     dashboard: 'Dashboard',
     announcements: 'Announcements',
     apiKeys: 'API Keys',

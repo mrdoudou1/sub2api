@@ -216,6 +216,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/chat',
+    name: 'AIChat',
+    component: () => import('@/views/ai/ChatView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: false, title: 'AI Chat', titleKey: 'nav.aiChat' }
+  },
+  {
+    path: '/studio',
+    name: 'AIStudio',
+    component: () => import('@/views/ai/StudioView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: false, title: 'Image & Video', titleKey: 'nav.aiStudio' }
+  },
+  {
     path: '/batch-image',
     name: 'BatchImageGuide',
     alias: '/docs/batch-image',

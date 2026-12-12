@@ -1,0 +1,96 @@
+// @vitest-environment node
+import { describe, expect, it, vi } from 'vitest'
+vi.mock('@/api/keys', () => ({}))
+vi.mock('@/stores/auth', () => ({}))
+import { complete, payload, context, createThread, readUsage, streamRecords, type Message } from './chat'
+import { relayBase } from './gateway'
+
+const c = { base: 'https://relay.example/v1', key: 'demo', site: false, scope: 'test' }
+describe('chat', () => {
+  it('keeps the first turn stable and avoids duplicating attachments', async () => {
+    const t = createThread(7)
+    t.model = 'gpt'
+    t.config.system = 'System'
+    const files = [{hash:'a',name:'test',text:'only once'},{hash:'b',name:'photo',image:'data:image/png;base64,abc'}]
+    const input: Message[] = [{role:'user',text:'first',files}]
+    const a = await payload(t,c,input)
+    const b = await payload(t,c,[...input,{role:'assistant',text:'answer'},{role:'user',text:'again',files}])
+    expect(a.stream).toBe(false)
+    expect(a).not.toHaveProperty('stream_options')
+    expect(b.prompt_cache_key).toEqual(a.prompt_cache_key)
+    expect(b.messages?.slice(0,2)).toEqual(a.messages)
+    expect(b.messages?.[3].content).toEqual('again')
+    expect(JSON.stringify(b)).not.toContain(c.key)
+    expect((await payload(t,{...c,scope:'other'}, input)).prompt_cache_key).not.toBe(a.prompt_cache_key)
+    t.model = 'other'
+    expect((await payload(t,c,input)).prompt_cache_key).not.toBe(a.prompt_cache_key)
+    t.config.protocol = 'responses'
+    t.config.cache = false
+    const r = await payload(t,c,input)
+    expect(r.stream).toBe(false)
+    expect(r.input?.[1].content).toContainEqual({type:'input_image',image_url:files[1].image})
+    expect(r.prompt_cache_key).toBeUndefined()
+  })
+  it('can restore original history after compression', () => {
+    const t = createThread(1)
+    t.messages = [{role:'user',text:'original'},{role:'assistant',text:'answer'},{role:'user',text:'next'}]
+    t.summary = 'summary'
+    t.cut = 2
+    expect(context(t)).toHaveLength(2)
+    t.config.mode = 'full'
+    expect(context(t)).toHaveLength(3)
+  })
+  it('returns a full reply for an image plus text, including array content', async () => {
+    const t = createThread(1)
+    t.model = 'gpt'
+    t.config.effort = 'high'
+    const input: Message[] = [{ role:'user', text:'Describe', files:[{name:'test.png',hash:'img',image:'data:image/png;base64,AA=='}] }]
+    const mock = vi.fn().mockResolvedValue(Response.json({ choices:[{ message:{ content:[{type:'text',text:'visible'}] } }] }))
+    vi.stubGlobal('fetch',mock)
+    try {
+      const result: Message = {role:'assistant',text:''}
+      await complete(t,c,input,new AbortController().signal,result,()=>{})
+      expect(result.text).toBe('visible')
+      const data = JSON.parse(mock.mock.calls[0][1].body)
+      expect(data).toMatchObject({stream:false, reasoning_effort:'high'})
+      expect(data.messages[0].content.map((x:{type:string})=>x.type)).toEqual(['text','image_url'])
+      t.config.output='stream'
+      expect((await payload(t,c,input)).stream).toBe(true)
+    } finally { vi.unstubAllGlobals() }
+  })
+  it('ends a stalled response and never retries a paid request automatically', async () => {
+    vi.useFakeTimers()
+    const mock = vi.fn((_url,init)=>new Promise((_,reject)=>init.signal.addEventListener('abort',()=>reject(Error('abort')))))
+    vi.stubGlobal('fetch',mock)
+    try {
+      const task = complete(createThread(1),c,[{role:'user',text:'hello'}],new AbortController().signal,{role:'assistant',text:''},()=>{})
+      const rejected = expect(task).rejects.toThrow('长时间未返回')
+      await vi.waitFor(()=>expect(mock).toHaveBeenCalledTimes(1))
+      await vi.advanceTimersByTimeAsync(121000)
+      await rejected
+      expect(mock).toHaveBeenCalledTimes(1)
+    } finally { vi.unstubAllGlobals(); vi.useRealTimers() }
+  })
+  it('does not infer missing usage', () => {
+    expect(readUsage({prompt_tokens:10}).cached).toBeUndefined()
+    expect(readUsage({input_tokens:5000,input_tokens_details:{cached_tokens:0}}).cached).toBe(0)
+    expect(readUsage({prompt_tokens:5000,prompt_tokens_details:{cached_tokens:2048}}).cached).toBe(2048)
+  })
+  it('handles fragmented SSE, comments and non-ASCII data', async () => {
+    const data = new TextEncoder().encode(': ping\r\n\r\ndata: 你好\r\n\r\ndata: [DONE]\n\n')
+    const stream = new ReadableStream({start(controller) {
+      for (const byte of data) controller.enqueue(Uint8Array.of(byte))
+      controller.close()
+    }})
+    const records:string[]=[]
+    expect(await streamRecords(new Response(stream), s => records.push(s))).toBe(true)
+    expect(records).toEqual(['你好'])
+  })
+  it('normalizes HTTPS bases and rejects URL credentials', () => {
+    expect(relayBase('https://host.example/v1/chat/completions')).toBe('https://host.example/v1')
+    expect(relayBase('https://host.example')).toBe('https://host.example/v1')
+    for (const bad of ['http://example.com','https://user@host','https://example.com?key=x','javascript:foo']) {
+      expect(() => relayBase(bad)).toThrow()
+    }
+  })
+})

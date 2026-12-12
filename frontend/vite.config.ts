@@ -110,6 +110,8 @@ export default defineConfig(({ mode }) => {
          */
         manualChunks(id: string) {
           if (id.includes('node_modules')) {
+            // Only load AI document parsers and formatting tools on demand.
+            if (/\/(pdfjs-dist|fflate|highlight.js|katex)\//.test(id)) return
             // Vue 核心库
             if (
               id.includes('/vue/') ||
