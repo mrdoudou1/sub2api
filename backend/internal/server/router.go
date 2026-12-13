@@ -90,11 +90,14 @@ func SetupRouter(
 	}
 
 	// 注册路由
-	if handlers != nil && handlers.Studio != nil {
-		handlers.Studio.BindImageGateway(r, apiKeyService)
-	}
 	registerRoutes(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient)
 
+	if handlers != nil && handlers.Studio != nil {
+		r.GET("/api/v1/studio-input/:id/source.mp4", handlers.Studio.SourceVideo)
+		r.HEAD("/api/v1/studio-input/:id/source.mp4", handlers.Studio.SourceVideo)
+		handlers.Studio.SetPublicBase(cfg.Server.FrontendURL)
+		handlers.Studio.BindImageGateway(r, apiKeyService)
+	}
 	return r
 }
 

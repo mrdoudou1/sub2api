@@ -34,6 +34,8 @@ func RegisterAdminRoutes(
 	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
 		admin.GET("/studio", h.Studio.AdminList)
+		admin.DELETE("/studio/:id", h.Studio.AdminDelete)
+		admin.DELETE("/studio/:id/files/:file", h.Studio.AdminDeleteFile)
 		admin.GET("/studio/:id/files/:file", h.Studio.AdminFile)
 
 		// 部署与运营合规确认

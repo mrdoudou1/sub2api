@@ -17,7 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -31,13 +31,16 @@ import (
 )
 
 type StudioHandler struct {
-	lastExpiryCheck atomic.Int64
-	db              *sql.DB
-	root            string
-	slots           chan struct{}
-	jobs            chan struct{}
-	gateway         http.Handler
-	keys            studioKeys
+	queueMu    sync.Mutex
+	queue      []*studioJob
+	secret     []byte
+	publicBase string
+	db         *sql.DB
+	root       string
+	slots      chan struct{}
+	jobs       chan struct{}
+	gateway    http.Handler
+	keys       studioKeys
 }
 
 func NewStudioHandler(db *sql.DB) *StudioHandler {
@@ -49,26 +52,31 @@ func NewStudioHandler(db *sql.DB) *StudioHandler {
 }
 
 type studioSummary struct {
-	State    string   `json:"state,omitempty"`
-	Message  string   `json:"message,omitempty"`
-	Count    int      `json:"count,omitempty"`
-	Preview  int      `json:"preview,omitempty"`
-	Model    string   `json:"model"`
-	Prompt   string   `json:"prompt"`
-	Size     string   `json:"size"`
-	Quality  string   `json:"quality"`
-	Duration int      `json:"duration"`
-	Elapsed  int      `json:"elapsed"`
-	Files    []string `json:"files"`
-	Poster   bool     `json:"poster"`
+	Slots     []int    `json:"slots,omitempty"`
+	Resumable bool     `json:"resumable,omitempty"`
+	Progress  int      `json:"progress,omitempty"`
+	State     string   `json:"state,omitempty"`
+	Message   string   `json:"message,omitempty"`
+	Count     int      `json:"count,omitempty"`
+	Preview   int      `json:"preview,omitempty"`
+	Model     string   `json:"model"`
+	Prompt    string   `json:"prompt"`
+	Size      string   `json:"size"`
+	Quality   string   `json:"quality"`
+	Duration  int      `json:"duration"`
+	Elapsed   int      `json:"elapsed"`
+	Files     []string `json:"files"`
+	Poster    bool     `json:"poster"`
 }
 type studioRow struct {
-	ID      string          `json:"id"`
-	User    int64           `json:"user_id"`
-	Email   string          `json:"email,omitempty"`
-	Kind    string          `json:"kind"`
-	Summary json.RawMessage `json:"summary"`
-	Created time.Time       `json:"created_at"`
+	ID       string          `json:"id"`
+	User     int64           `json:"user_id"`
+	Email    string          `json:"email,omitempty"`
+	Kind     string          `json:"kind"`
+	Summary  json.RawMessage `json:"summary"`
+	Favorite bool            `json:"favorite"`
+	Category string          `json:"category"`
+	Created  time.Time       `json:"created_at"`
 }
 
 // The personal routes are always scoped, even for an administrator.
@@ -97,8 +105,6 @@ func (h *StudioHandler) list(c *gin.Context, admin bool) {
 	if !ok {
 		return
 	}
-	// Reconcile jobs interrupted by a process restart without ever re-submitting them.
-	h.expireImages()
 	page, _ := strconv.Atoi(c.Query("page"))
 	if page < 1 || page > 1000000 {
 		page = 1
@@ -112,16 +118,19 @@ func (h *StudioHandler) list(c *gin.Context, admin bool) {
 		}
 	}
 	kind := c.Query("kind")
+	filter := []any{uid, kind, strings.TrimSpace(c.Query("q")), c.Query("category"), c.Query("favorite") == "true"}
 	const from = ` FROM studio_generations s JOIN users u ON s.user_id=u.id
- WHERE ($1::bigint=0 OR s.user_id=$1) AND ($2::text='' OR s.kind=$2)`
+ WHERE ($1::bigint=0 OR s.user_id=$1) AND ($2::text='' OR s.kind=$2)
+ AND ($3::text='' OR strpos(lower(concat_ws(' ',s.summary->>'prompt',s.summary->>'model',s.category)),lower($3))>0)
+ AND ($4::text='' OR s.category=$4) AND (NOT $5::boolean OR s.favorite)`
 	ctx := c.Request.Context()
 	var total int64
-	if err := h.db.QueryRowContext(ctx, "SELECT count(*)"+from, uid, kind).Scan(&total); err != nil {
+	if err := h.db.QueryRowContext(ctx, "SELECT count(*)"+from, filter...).Scan(&total); err != nil {
 		studioError(c)
 		return
 	}
-	rows, err := h.db.QueryContext(ctx, `SELECT s.id,s.user_id,u.email,s.kind,s.summary,s.created_at`+from+
-		` ORDER BY s.created_at DESC,s.id DESC LIMIT 15 OFFSET $3`, uid, kind, (page-1)*15)
+	rows, err := h.db.QueryContext(ctx, `SELECT s.id,s.user_id,u.email,s.kind,s.summary,s.created_at,s.favorite,s.category`+from+
+		` ORDER BY s.created_at DESC,s.id DESC LIMIT 15 OFFSET $6`, append(filter, (page-1)*15)...)
 	if err != nil {
 		studioError(c)
 		return
@@ -130,7 +139,7 @@ func (h *StudioHandler) list(c *gin.Context, admin bool) {
 	items := []studioRow{}
 	for rows.Next() {
 		var r studioRow
-		if err = rows.Scan(&r.ID, &r.User, &r.Email, &r.Kind, &r.Summary, &r.Created); err != nil {
+		if err = rows.Scan(&r.ID, &r.User, &r.Email, &r.Kind, &r.Summary, &r.Created, &r.Favorite, &r.Category); err != nil {
 			studioError(c)
 			return
 		}
@@ -186,6 +195,11 @@ func (h *StudioHandler) file(c *gin.Context, admin bool) {
 		return
 	}
 	name := c.Param("file")
+	if name == "source" && !admin {
+		c.Header("Content-Type", "video/mp4")
+		c.File(filepath.Join(dir, "source.mp4"))
+		return
+	}
 	if name == "preview" && info.State == "running" && info.Preview > 0 {
 		c.Header("Content-Type", "image/jpeg")
 		c.File(filepath.Join(dir, "preview.jpg"))
@@ -199,15 +213,25 @@ func (h *StudioHandler) file(c *gin.Context, admin bool) {
 			response.NotFound(c, "未找到文件")
 			return
 		}
-		name = strconv.Itoa(n) + "." + info.Files[n]
+		slot := n
+		if len(info.Slots) == len(info.Files) {
+			slot = info.Slots[n]
+		}
+		if expected := c.Query("slot"); expected != "" && strconv.Itoa(slot) != expected {
+			response.Error(c, 409, "作品已更新，请刷新")
+			return
+		}
+		name = strconv.Itoa(slot) + "." + info.Files[n]
 	}
 	c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Content-Disposition", `attachment; filename="studio-`+name+`"`)
 	c.File(filepath.Join(dir, name))
 }
-func (h *StudioHandler) Delete(c *gin.Context) {
-	uid, ok := studioScope(c, false)
+func (h *StudioHandler) Delete(c *gin.Context)      { h.deleteWork(c, false) }
+func (h *StudioHandler) AdminDelete(c *gin.Context) { h.deleteWork(c, true) }
+func (h *StudioHandler) deleteWork(c *gin.Context, admin bool) {
+	uid, ok := studioScope(c, admin)
 	if !ok {
 		return
 	}
@@ -217,7 +241,7 @@ func (h *StudioHandler) Delete(c *gin.Context) {
 		return
 	}
 	var deleted string
-	err = h.db.QueryRowContext(c.Request.Context(), "DELETE FROM studio_generations WHERE id=$1 AND user_id=$2 AND (summary->>'state') IS DISTINCT FROM 'running' RETURNING id", id.String(), uid).Scan(&deleted)
+	err = h.db.QueryRowContext(c.Request.Context(), "DELETE FROM studio_generations WHERE id=$1 AND ($2::bigint=0 OR user_id=$2) AND COALESCE(summary->>'state','done') NOT IN ('queued','running','saving') RETURNING id", id.String(), uid).Scan(&deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		response.NotFound(c, "未找到作品")
 		return
@@ -439,4 +463,73 @@ func studioThumb(dir, source, target string) bool {
 	}
 	err = jpeg.Encode(out, dst, &jpeg.Options{Quality: 84})
 	return out.Close() == nil && err == nil
+}
+
+// Slots are immutable file numbers. An old tab cannot delete a different
+// picture when a preceding picture in the same generation has been removed.
+func (h *StudioHandler) AdminDeleteFile(c *gin.Context) {
+	if _, ok := studioScope(c, true); !ok {
+		return
+	}
+	id, e := uuid.Parse(c.Param("id"))
+	slot, err := strconv.Atoi(c.Param("file"))
+	if e != nil || err != nil || slot < 0 || slot > 9 {
+		response.BadRequest(c, "作品编号无效")
+		return
+	}
+	ctx := c.Request.Context()
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		studioError(c)
+		return
+	}
+	defer tx.Rollback()
+	var raw []byte
+	var info studioSummary
+	err = tx.QueryRowContext(ctx, `SELECT summary FROM studio_generations WHERE id=$1 AND kind IN ('gpt','grok') AND coalesce(summary->>'state','done')='done' FOR UPDATE`, id.String()).Scan(&raw)
+	if err != nil || json.Unmarshal(raw, &info) != nil || len(info.Files) < 2 {
+		response.Error(c, 409, "作品已变更，请刷新后再操作")
+		return
+	}
+	if len(info.Slots) == 0 {
+		for i := range info.Files {
+			info.Slots = append(info.Slots, i)
+		}
+	}
+	idx := -1
+	for i, n := range info.Slots {
+		if n == slot {
+			idx = i
+		}
+	}
+	if idx < 0 || len(info.Files) != len(info.Slots) {
+		response.Error(c, 409, "图片已移除，请刷新")
+		return
+	}
+	dir := filepath.Join(h.root, id.String())
+	path := filepath.Join(dir, strconv.Itoa(slot)+"."+info.Files[idx])
+	info.Files = append(info.Files[:idx], info.Files[idx+1:]...)
+	info.Slots = append(info.Slots[:idx], info.Slots[idx+1:]...)
+	if idx == 0 {
+		info.Poster = false
+	}
+	updated, _ := json.Marshal(info)
+	if _, err = tx.ExecContext(ctx, "UPDATE studio_generations SET summary=$2 WHERE id=$1", id.String(), string(updated)); err != nil {
+		studioError(c)
+		return
+	}
+	if tx.Commit() != nil {
+		studioError(c)
+		return
+	}
+	remove := func(p string) bool { err := os.Remove(p); return err == nil || os.IsNotExist(err) }
+	ok := remove(path)
+	if idx == 0 {
+		ok = remove(filepath.Join(dir, "poster.jpg")) && ok
+	}
+	if !ok {
+		response.Error(c, 500, "已从作品库移除，但硬盘文件清理失败")
+		return
+	}
+	response.Success(c, true)
 }

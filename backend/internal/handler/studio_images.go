@@ -33,25 +33,12 @@ type studioKeys interface {
 
 func (h *StudioHandler) BindImageGateway(gateway http.Handler, keys studioKeys) {
 	h.gateway, h.keys = gateway, keys
-	// A task in another process may still be running. Only retire expired leases.
-	h.expireImages()
-}
-func (h *StudioHandler) expireImages() {
-	now := time.Now().Unix()
-	prev := h.lastExpiryCheck.Load()
-	if now-prev < 60 || !h.lastExpiryCheck.CompareAndSwap(prev, now) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err := h.db.ExecContext(ctx, `UPDATE studio_generations SET summary=(summary - 'preview') || '{"state":"failed","message":"生成已中断，请先核对用量再重试。"}'::jsonb
- WHERE summary->>'state'='running' AND created_at < now()-interval '65 minutes'`)
-	if err != nil {
-		log.Print("studio: could not check expired image jobs")
-	}
+	h.recoverQueue()
 }
 
 type studioJob struct {
+	checkpoint studioCheckpoint
+
 	h                                *StudioHandler
 	id, dir, key, base, path, remote string
 	custom                           bool
@@ -82,25 +69,20 @@ func (j *studioJob) settings() error {
 	return os.Rename(tmp, filepath.Join(j.dir, "settings.json"))
 }
 
-// The browser submits a snapshot and an API payload. Credentials go only into
-// the in-memory job, never into settings, database rows, or an audit body.
+// A request ID is unique per user. Queue credentials never enter the replay settings.
 func (h *StudioHandler) SubmitImages(c *gin.Context) {
 	uid, ok := studioScope(c, false)
 	if !ok {
 		return
 	}
 	select {
-	case h.jobs <- struct{}{}:
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
 	default:
-		response.Error(c, 429, "后台生图任务已满，请稍后提交")
+		response.Error(c, 429, "正在上传其他任务，请稍后再试")
 		return
 	}
 	started := false
-	defer func() {
-		if !started {
-			<-h.jobs
-		}
-	}()
 	if os.MkdirAll(h.root, 0700) != nil {
 		studioError(c)
 		return
@@ -110,7 +92,7 @@ func (h *StudioHandler) SubmitImages(c *gin.Context) {
 		response.Error(c, 507, "服务器空间不足，未提交生图任务")
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 102<<20)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 232<<20)
 	reader, e := c.Request.MultipartReader()
 	if e != nil {
 		response.BadRequest(c, "生图请求格式错误")
@@ -135,15 +117,15 @@ func (h *StudioHandler) SubmitImages(c *gin.Context) {
 		return
 	}
 	var opts struct {
-		Kind, Model, Prompt, Size, Quality, Aspect, Resolution, Protocol string
-		Count, Width, Height, Timeout, Interval                          int
+		Kind, Model, Prompt, Size, Quality, Aspect, Resolution, Protocol, Mode string
+		Count, Width, Height, Timeout, Interval, Duration                      int
 	}
 	body := part("body", 48<<20)
-	if json.Unmarshal(j.meta.Options, &opts) != nil || !json.Valid(body) || (opts.Kind != "gpt" && opts.Kind != "grok") ||
+	if json.Unmarshal(j.meta.Options, &opts) != nil || !json.Valid(body) || (opts.Kind != "gpt" && opts.Kind != "grok" && opts.Kind != "video") ||
 		opts.Count < 1 || opts.Count > 10 || len(opts.Model) > 256 || opts.Model == "" || len(opts.Prompt) > 150000 ||
 		len(opts.Size)+len(opts.Aspect)+len(opts.Resolution)+len(opts.Quality) > 200 || opts.Timeout < 1 || opts.Timeout > 60 ||
-		gjson.GetBytes(body, "model").String() != strings.TrimSpace(opts.Model) || gjson.GetBytes(body, "n").Int() != int64(opts.Count) ||
-		gjson.GetBytes(body, "prompt").String() != strings.TrimSpace(opts.Prompt) {
+		gjson.GetBytes(body, "model").String() != strings.TrimSpace(opts.Model) || (opts.Kind != "video" && gjson.GetBytes(body, "n").Int() != int64(opts.Count)) ||
+		(opts.Protocol != "legacy" && gjson.GetBytes(body, "prompt").String() != strings.TrimSpace(opts.Prompt)) {
 		response.BadRequest(c, "请核对生成参数，含参考图的请求不能超过 48 MB")
 		return
 	}
@@ -180,11 +162,11 @@ func (h *StudioHandler) SubmitImages(c *gin.Context) {
 			}
 		}
 	}
-	j.info = studioSummary{State: "running", Count: opts.Count, Files: []string{}, Model: opts.Model, Prompt: opts.Prompt, Size: opts.Size, Quality: opts.Quality}
+	j.info = studioSummary{State: "queued", Count: opts.Count, Files: []string{}, Model: opts.Model, Prompt: opts.Prompt, Size: opts.Size, Quality: opts.Quality}
 	if opts.Size == "custom" {
 		j.info.Size = fmt.Sprintf("%dx%d", opts.Width, opts.Height)
 	}
-	if opts.Kind == "grok" && opts.Protocol != "compat" {
+	if opts.Kind != "gpt" && opts.Protocol != "compat" {
 		j.info.Size = strings.TrimSpace(strings.ToUpper(opts.Resolution) + " " + opts.Aspect)
 	}
 	j.dir = filepath.Join(h.root, j.id)
@@ -198,6 +180,47 @@ func (h *StudioHandler) SubmitImages(c *gin.Context) {
 			_ = os.RemoveAll(j.dir)
 		}
 	}()
+	if opts.Kind == "video" {
+		j.info.Count = 1
+		j.info.Duration = opts.Duration
+		j.path = "/videos/generations"
+		switch opts.Mode {
+		case "edit", "extend":
+			j.path = "/videos/extensions"
+			j.info.Size = "延长"
+			if opts.Mode == "edit" {
+				j.path = "/videos/edits"
+				j.info.Duration = 0
+				j.info.Size = "原片"
+			}
+			if gjson.GetBytes(j.meta.Options, "localVideo").Bool() {
+				p, e := reader.NextPart()
+				if e != nil || p.FormName() != "source" || h.publicBase == "" {
+					response.BadRequest(c, "缺少本地视频或本站公开地址")
+					return
+				}
+				ext, _, e := writeStudioFile(j.dir, "source", p, 128<<20, true)
+				if e != nil || ext != "mp4" {
+					response.BadRequest(c, "请上传不超过 128 MB 的 MP4 视频")
+					return
+				}
+			}
+		case "generate":
+			if j.custom && opts.Protocol == "compat" {
+				j.path = "/videos"
+			}
+			if j.custom && opts.Protocol == "legacy" {
+				j.path = "/chat/completions"
+			}
+		default:
+			response.BadRequest(c, "视频任务类型无效")
+			return
+		}
+	}
+	if j.prepare(body) != nil {
+		studioError(c)
+		return
+	}
 	if j.settings() != nil {
 		studioError(c)
 		return
@@ -214,7 +237,7 @@ func (h *StudioHandler) SubmitImages(c *gin.Context) {
 	}
 	if stored == j.id {
 		started = true
-		go j.run(body)
+		h.enqueue(j)
 	}
 	response.Accepted(c, gin.H{"id": stored})
 }
@@ -223,23 +246,27 @@ func (j *studioJob) update() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	summary, _ := json.Marshal(j.info)
-	_, err := j.h.db.ExecContext(ctx, `UPDATE studio_generations SET summary=$1 WHERE id=$2 AND user_id=$3 AND summary->>'state'='running'`, string(summary), j.id, j.meta.Owner)
+	_, err := j.h.db.ExecContext(ctx, `UPDATE studio_generations SET summary=$1 WHERE id=$2 AND user_id=$3 AND summary->>'state' IN ('queued','running','saving')`, string(summary), j.id, j.meta.Owner)
 	return err
 }
-func (j *studioJob) run(body []byte) {
+func (j *studioJob) run() {
 	start := time.Now()
-	defer func() { <-j.h.jobs }()
+	defer j.h.nextJob()
 	ctx, cancel := context.WithTimeout(context.Background(), j.timeout)
 	defer cancel()
-	message := "后台生图中断，请核对用量后再重试。"
+	message := "后台生成中断，请核对用量后再重试。"
 	defer func() {
 		if recover() != nil {
 			log.Printf("studio: job %s interrupted", j.id)
 		}
 
 		j.info.State = "failed"
+		j.info.Resumable = false
 		j.info.Preview = 0
 		_ = os.Remove(filepath.Join(j.dir, "preview.jpg"))
+		if !j.checkpoint.Created.IsZero() {
+			start = j.checkpoint.Created
+		}
 		j.info.Elapsed = max(1, int(time.Since(start).Seconds()))
 		j.meta.Elapsed = j.info.Elapsed
 		if len(j.info.Files) > 0 {
@@ -247,23 +274,36 @@ func (j *studioJob) run(body []byte) {
 				message = fmt.Sprintf("已保存 %d / %d 张，部分图片未返回。", len(j.info.Files), j.info.Count)
 			}
 			j.info.State = "done"
-			if j.info.Files[0] != "svg" {
+			if j.video() {
+				j.info.Poster = j.videoPoster()
+			} else if j.info.Files[0] != "svg" {
 				j.info.Poster = studioPoster(j.dir, j.info.Files[0])
 			}
 			if j.settings() != nil {
-				message = "图片已保存，未能更新实际提示词。"
+				message = "作品已保存，未能更新实际提示词。"
+			}
+		}
+		if j.video() && j.info.State == "failed" && strings.Contains(message, "继续查询") && (j.checkpoint.Task != "" || j.checkpoint.URL != "") {
+			j.info.Resumable = true
+			j.checkpoint.RelayKey = ""
+			if j.persist() != nil {
+				j.info.Resumable = false
 			}
 		}
 		j.info.Message = message
 		for i := 0; i < 4; i++ {
 			if j.update() == nil {
+				if !j.info.Resumable {
+					_ = os.Remove(filepath.Join(j.dir, "task.bin"))
+				}
+				_ = os.Remove(filepath.Join(j.dir, "request.json"))
 				return
 			}
 			time.Sleep(time.Duration(i+1) * time.Second)
 		}
 		log.Printf("studio: unable to finalize job %s", j.id)
 	}()
-	message = j.generate(ctx, body)
+	message = j.execute(ctx)
 }
 
 // Re-enter the normal /v1 gateway with the caller's address and the owned API
@@ -333,6 +373,10 @@ var studioTaskID = regexp.MustCompile("^[a-zA-Z0-9_-]{1,256}$")
 
 func (j *studioJob) generate(ctx context.Context, body []byte) string {
 	path := j.path
+	if j.checkpoint.Task != "" {
+		path = "/images/" + j.checkpoint.Task
+		body = nil
+	}
 	for {
 		reader, status, err := j.request(ctx, path, body)
 		body = nil
@@ -354,6 +398,10 @@ func (j *studioJob) generate(ctx context.Context, body []byte) string {
 		if task != "" {
 			if !studioTaskID.MatchString(task) {
 				return "上游任务编号无效。"
+			}
+			j.checkpoint.Task = task
+			if j.persist() != nil {
+				return "保存任务编号失败"
 			}
 			path = "/images/" + task
 		}
@@ -460,6 +508,9 @@ func (j *studioJob) event(ctx context.Context, raw string, status int) (string, 
 	}
 	if len(items) == 0 && (d.Get("b64_json").Exists() || d.Get("url").Exists()) {
 		items = []gjson.Result{d}
+	}
+	if len(items) > 0 && j.h != nil {
+		j.phase("saving")
 	}
 	for _, item := range items {
 		if len(j.info.Files) >= j.info.Count {

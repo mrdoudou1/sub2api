@@ -31,7 +31,7 @@ defineProps<{ busy: boolean; media?: boolean; backgroundImages?: boolean }>()
       {{ g.keyError || '当前账号没有可用密钥。' }} <RouterLink class="underline" to="/keys">管理密钥</RouterLink>
     </div>
     <p v-if="g.custom || (g.status && !g.models.length)" class="text-xs text-gray-500 dark:text-gray-400">
-      {{ g.custom ? (backgroundImages?'后台生图由本站服务器转发至所填中转站，密钥仅在任务期间使用，不写入作品记录。':'消息和附件将直发所填地址，密钥仅在本页使用。请确认站点可信并允许跨域。') : '' }} {{ g.status }}
+      {{ g.custom ? (backgroundImages?'后台生成由本站转发，密钥在排队及执行期间加密暂存，完成后清除。':'消息和附件将直发所填地址，密钥仅在本页使用。请确认站点可信并允许跨域。') : '' }} {{ g.status }}
     </p>
   </fieldset>
 </template>

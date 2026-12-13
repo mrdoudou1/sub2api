@@ -7,23 +7,20 @@ import Icon from '@/components/icons/Icon.vue'
 import ConnectionBar from './ConnectionBar.vue'
 import StudioControls from './StudioControls.vue'
 import { detail, useGateway } from './gateway'
-import { generate } from './media'
+import PromptRefiner from './PromptRefiner.vue'
 import { apiClient } from '@/api/client'
 import { defaults, hasAdvancedQuality, isGPT2, mediaRequest, sizes, type Kind, type MediaOptions, type Protocol } from './mediaOptions'
 
 import { useAuthStore } from '@/stores/auth'
 import StudioGallery from './StudioGallery.vue'
-import { errorText, readSettings, saveWork, type Work, type Snapshot } from './studioHistory'
+import { errorText, readSettings, workFile, type Work } from './studioHistory'
 
 const owner=useAuthStore().user?.id
 const gallery=ref<InstanceType<typeof StudioGallery>>()
 const editor=ref<HTMLElement>()
-const saving=ref(false)
+const sourceVideo=ref<File>()
 const restoring=ref(false)
-const needsSave=ref(false)
 const note=ref('')
-let snapshot:Snapshot|undefined
-let videoBlob:Blob|undefined
 let approvedRelay=''
 let keepModel=''
 const g = useGateway()
@@ -45,32 +42,19 @@ const models = computed(()=>{
 const modelOptions=computed(()=>models.value.map(value=>({value,label:value})))
 const busy=ref(false)
 const readers=ref(0)
-const locked=computed(()=>busy.value || saving.value || restoring.value || readers.value>0)
+const locked=computed(()=>busy.value || restoring.value || readers.value>0)
 const error=ref('')
-const status=ref('')
-const result=ref('')
-const outputPanel=ref<HTMLElement>()
-const id=ref('')
 let task:AbortController|undefined
-let saved: {options:MediaOptions;scope:string} | undefined
 function clear() {
-  snapshot=undefined
-  videoBlob=undefined
-  needsSave.value=false
+  sourceVideo.value=undefined
   note.value=''
-  if(result.value.startsWith('blob:')) URL.revokeObjectURL(result.value)
-  result.value=''
-  status.value=''
   error.value=''
-  id.value=''
-  saved=undefined
 }
 function choose(kind:Kind, protocol:Protocol='xai') {
-  if(locked.value || (needsSave.value && !confirm("作品尚未保存，确定放弃？"))) return
-  if ((id.value && !result.value) && !confirm('切换后将清空当前任务编号，仍要继续？')) return
+  if(locked.value) return
   const current=o.value
   const prompt=current.prompt
-  if ((current.images.length || current.first.length || current.last.length || current.keyframes.length || current.videoUrl)
+  if ((current.images.length || current.first.length || current.last.length || current.keyframes.length || current.videoUrl || sourceVideo.value)
     && !confirm('切换后将清空当前素材，提示词会保留。继续吗？')) return
   clear()
   o.value=defaults(kind,protocol)
@@ -83,7 +67,7 @@ watch(()=>g.custom,()=>{
     const prompt=o.value.prompt
     o.value=defaults(o.value.kind,'xai')
     o.value.prompt=prompt
-    if(!needsSave.value)clear()
+    clear()
   }
 })
 watch(()=>g.models,()=>{
@@ -96,8 +80,7 @@ watch(()=>o.value.model,()=>{
   if(/mini/i.test(opts.model) && opts.fidelity==='high') opts.fidelity=''
 })
 function reference(row:Work,source:string){
-  if(locked.value || (needsSave.value && !confirm('当前作品尚未保存，确定放弃？')))return
-  if(id.value && !result.value && !confirm('使用参考图将清空原任务编号，确定继续？'))return
+  if(locked.value)return
   clear()
   const opts=defaults(row.kind)
   opts.images=[source]
@@ -110,8 +93,7 @@ function reference(row:Work,source:string){
   if(window.innerWidth<1024)editor.value?.scrollIntoView({block:'start'})
 }
 async function restore(row:Work,retry:boolean) {
-  if(locked.value || (needsSave.value && !confirm('当前作品尚未保存，确定放弃？')))return
-  if(id.value && !result.value && !confirm('载入将清空当前任务编号，确定继续？')) return
+  if(locked.value)return
   restoring.value=true
   error.value=''
   let submit=false
@@ -123,7 +105,9 @@ async function restore(row:Work,retry:boolean) {
     const restored={...defaults(row.kind),...data.options}
     if(restored.protocol==='grok2api')restored.protocol='xai'
     if(retry && !confirm('将使用'+(data.custom?'当前自定义中转站':key?.name || '当前密钥')+'重新生成'+(row.kind==='video'?'视频':restored.count+' 张图片')+'，会产生新的费用。继续吗？'))return
+    const local=restored.localVideo?new File([await workFile(false,row.id,'source')],'source.mp4',{type:'video/mp4'}):undefined
     clear()
+    sourceVideo.value=local
     if(key && !data.custom)g.selected=key.id
     keepModel=restored.model
     o.value=restored
@@ -136,29 +120,55 @@ async function restore(row:Work,retry:boolean) {
   finally{restoring.value=false}
   if(submit)await run()
 }
-async function archive(){
-  if(!snapshot || saving.value)return
-  saving.value=true
-  needsSave.value=true
-  error.value=''
-  status.value='正在保存到服务器…'
-  const controller=task=new AbortController()
-  try {
-    await saveWork(snapshot,[],result.value,controller.signal,videoBlob)
-    clear()
-    note.value='已保存视频，可在我的作品中查看'
+function selectGrok(){
+  if(!g.custom && g.current?.group?.platform!=='grok'){
+    const key=g.keys.find(k=>k.group?.platform==='grok')
+    if(key)g.selected=key.id
+  }
+}
+function toVideo(source:string|File,mode:'generate'|'edit'|'extend'){
+  if(locked.value)return
+  clear()
+  selectGrok()
+  const opts=defaults('video')
+  if(typeof source==='string'){
+    opts.first=[source]
+    opts.model=g.models.find(m=>/grok.*video/i.test(m))||opts.model
+  }else sourceVideo.value=source
+  opts.mode=mode
+  keepModel=opts.model
+  o.value=opts
+  editor.value?.scrollTo({top:0})
+  if(window.innerWidth<1024)editor.value?.scrollIntoView({block:'start'})
+  note.value=mode==='generate'?'已设为视频首帧，请描述动作和镜头。':'已载入源视频，请填写提示词。'
+}
+function authorize(base:string){
+  if(approvedRelay===base)return true
+  if(!confirm('本站服务器将向 '+base+' 提交任务。密钥在排队和执行期间加密暂存，任务结束后清除。是否继续？'))return false
+  approvedRelay=base
+  return true
+}
+async function resume(row:Work){
+  if(locked.value)return
+  restoring.value=true
+  try{
+    const data=await readSettings(row.id)
+    if(data.custom && !g.custom)throw Error('请切换到创建任务时的中转站')
+    const conn=data.custom?g.connection():undefined
+    if(conn && !authorize(conn.base))return
+    await apiClient.post('/studio/'+row.id+'/resume',conn?{base:conn.base,key:conn.key}:{})
+    error.value=''
+    note.value='已恢复原任务查询，不会再次提交生成。'
     gallery.value?.newest()
-  }catch(e){
-    status.value=''
-    error.value='生成已完成，保存失败。'+errorText(e)+'。请下载或重新保存，无需再次生成。'
-  }finally{saving.value=false;task=undefined}
+  }catch(e){error.value=errorText(e)}
+  finally{restoring.value=false}
 }
 function warnLeave(e:BeforeUnloadEvent){
-  if(saving.value || needsSave.value || busy.value){e.preventDefault();e.returnValue=''}
+  if(busy.value){e.preventDefault();e.returnValue=''}
 }
 window.addEventListener('beforeunload',warnLeave)
-onBeforeRouteLeave(()=>!(busy.value || saving.value || needsSave.value) || confirm('本次生成尚未保存。离开可能丢失结果，上游仍可能计费。确定离开？'))
-async function run(resume=false) {
+onBeforeRouteLeave(()=>!(busy.value) || confirm('本次生成尚未保存。离开可能丢失结果，上游仍可能计费。确定离开？'))
+async function run() {
   if(locked.value || incompatible.value) return
   error.value=''
   let timer:ReturnType<typeof setTimeout>|undefined
@@ -167,7 +177,7 @@ async function run(resume=false) {
     busy.value=true
     const controller=new AbortController()
     task=controller
-    if (!resume && o.value.kind==='gpt' && o.value.images.length && o.value.overlay.length) {
+    if (o.value.kind==='gpt' && o.value.images.length && o.value.overlay.length) {
       const [source,overlay]=await Promise.all([o.value.images[0],o.value.overlay[0]].map(async url=>{
         const img=new Image()
         img.referrerPolicy='no-referrer'
@@ -177,53 +187,32 @@ async function run(resume=false) {
       }))
       if(source!==overlay) throw Error('蒙版或标注尺寸为 '+overlay+'，须与主图 '+source+' 一致')
     }
-    if(resume && (!saved || saved.scope!==conn.scope || !id.value)) throw Error('请切换回创建任务时的连接')
-    const options:MediaOptions=resume && saved ? saved.options : JSON.parse(JSON.stringify(o.value))
+    const options:MediaOptions=JSON.parse(JSON.stringify(o.value))
+    options.localVideo=options.kind==='video' && options.mode!=='generate' && !!sourceVideo.value
+    if(options.localVideo)options.videoUrl=''
     const request=mediaRequest(options)
-    if(!conn.site && options.kind!=='video' && approvedRelay!==conn.base){
-      if(!confirm('后台生图需要将自定义密钥临时发送给本站服务器，由服务器向 '+conn.base+' 提交请求。密钥不写入作品记录。是否继续？'))return
-      approvedRelay=conn.base
-    }
-    if (!resume && conn.site && options.kind==='grok' && options.images.length>5) throw Error('本站 Grok 图片编辑最多支持 5 张参考图')
-    if(!resume) {
-      if(needsSave.value && !confirm('当前作品尚未保存，确定放弃并开始新任务？'))return
-      if(id.value && !result.value && !confirm('原任务可能仍在计费。确定提交新任务？')) return
-      clear()
-      saved={options,scope:conn.scope}
-    }
-    const started=Date.now()
+    if(!conn.site && !authorize(conn.base))return
+    if(conn.site && options.kind==='grok' && options.images.length>5)throw Error('本站 Grok 图片编辑最多支持 5 张参考图')
     const requestId=crypto.randomUUID()
     controller.signal.throwIfAborted()
-    status.value=resume?'正在查询原任务…':'正在提交…'
-    timer=setTimeout(()=>controller.abort('timeout'),options.timeout*60000)
-    await nextTick()
-    if (window.innerWidth < 1024) outputPanel.value?.scrollIntoView({block:'center'})
-    if(options.kind!=='video'){
+    timer=setTimeout(()=>controller.abort('timeout'),180000)
       const body=JSON.stringify(request.body)
       if(new Blob([body]).size>48*1024*1024)throw Error('请求超过 48 MB，请压缩图片或减少素材数量')
       const form=new FormData()
       form.append('relay',JSON.stringify(conn.site?{}:{base:conn.base,key:conn.key}))
       form.append('settings',JSON.stringify({owner,request:requestId,options,custom:!conn.site,keyId:conn.site?g.selected:undefined}))
       form.append('body',body)
+      if(options.localVideo && sourceVideo.value)form.append('source',sourceVideo.value)
       try{
-        await apiClient.post('/studio/images',form,{headers:{'Content-Type':'multipart/form-data'},signal:controller.signal,timeout:120000})
+        await apiClient.post('/studio/images',form,{headers:{'Content-Type':'multipart/form-data'},signal:controller.signal,timeout:180000})
       }catch(e){
         gallery.value?.newest()
         throw Error(errorText(e)+'。请先查看我的作品，确认任务是否已提交。')
       }
-      clear()
-      note.value='已提交后台生图，可刷新或关闭页面。进度和结果见「我的作品」。'
-      gallery.value?.newest()
-      return
-    }
-    const progress=(job:string,message:string)=>{id.value=job;status.value=message}
-    result.value=await generate(options,conn,controller.signal,progress,resume?id.value:'',blob=>{videoBlob=blob})
-    clearTimeout(timer)
-    snapshot={request:requestId,owner:owner!,options,elapsed:Math.ceil((Date.now()-started)/1000),
-      custom:g.custom,keyId:g.custom?undefined:g.selected??undefined,revised:[]}
-    await archive()
+    note.value='任务已提交，可以关闭页面。在「我的作品」查看进度。'
+    gallery.value?.newest()
+    if(window.innerWidth<1024)gallery.value?.$el.scrollIntoView({block:'start'})
   } catch(e) {
-    status.value=''
     const reason=detail(e)
     error.value=task?.signal.aborted ? (task.signal.reason==='timeout'?'等待超时。':'已停止等待。')+'上游可能仍会生成并计费。' :
       reason.includes('Image generation is not enabled')?'当前分组未开启生图权限。':reason
@@ -237,7 +226,7 @@ onUnmounted(()=>{window.removeEventListener('beforeunload',warnLeave);task?.abor
     <div class="space-y-3 text-sm text-gray-800 dark:text-gray-100 lg:-m-5 lg:grid lg:h-[calc(100dvh-5.5rem)] lg:grid-cols-[clamp(360px,23vw,440px)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:gap-3 lg:space-y-0">
         <div class="card flex min-h-0 min-w-0 flex-col overflow-hidden">
           <div ref="editor" class="min-h-0 space-y-4 overflow-y-auto p-4">
-          <ConnectionBar :g="g" :busy="locked" media :background-images="!video"/>
+          <ConnectionBar :g="g" :busy="locked" media background-images/>
           <fieldset :disabled="locked" class="min-w-0 space-y-4">
             <div class="flex rounded-xl bg-gray-100 p-1 dark:bg-dark-900">
               <button v-for="(label,k) in labels" :key="k" class="flex-1 rounded-lg py-2.5 text-xs font-medium" :class="o.kind===k?'bg-white text-primary-600 shadow-sm dark:bg-dark-700 dark:text-primary-400':''" :aria-pressed="o.kind===k" @click="o.kind!==k && choose(k)">{{ label }}</button>
@@ -256,17 +245,16 @@ onUnmounted(()=>{window.removeEventListener('beforeunload',warnLeave);task?.abor
                 placeholder="选择或输入模型 ID" search-placeholder="搜索或输入模型 ID"
                 creatable-prefix="使用" empty-text="暂无可用模型，请手动输入模型 ID"/>
             </div>
-            <label class="block">提示词
-              <textarea v-model="o.prompt" class="input mt-1.5" rows="4" :placeholder="video?'描述主体、动作、镜头运动和声音…':'描述画面、构图、光线和风格…'"/>
-            </label>
-            <StudioControls :key="o.kind+o.protocol" v-model="o" :custom="g.custom" @reading="value=>readers+=value?1:-1"/>
+            <div class="flex items-center justify-between"><label for="studio-prompt">提示词</label><PromptRefiner v-model="o.prompt" :g="g" :video="video"/></div>
+            <div>
+              <textarea id="studio-prompt" v-model="o.prompt" class="input mt-1.5" rows="4" :placeholder="video?'描述主体、动作、镜头运动和声音…':'描述画面、构图、光线和风格…'"/>
+            </div>
+            <StudioControls v-model:source-video="sourceVideo" :key="o.kind+o.protocol" v-model="o" :custom="g.custom" @reading="value=>readers+=value?1:-1"/>
             <p v-if="incompatible" class="text-amber-600" role="alert">{{ incompatible }}</p>
           </fieldset>
           </div>
           <div class="mt-auto space-y-2 border-t border-gray-200 p-3 dark:border-dark-700">
-            <button v-if="saving" disabled class="btn btn-secondary w-full">正在保存…</button>
-            <button v-else-if="busy && !video" disabled class="btn btn-secondary w-full">正在提交，请稍候…</button>
-            <button v-else-if="busy" class="btn btn-secondary w-full" @click="task?.abort()">停止等待</button>
+            <button v-if="busy" disabled class="btn btn-secondary w-full">正在提交，请稍候…</button>
             <button v-else class="btn btn-primary w-full" :disabled="locked || !!incompatible || !o.model.trim()" @click="run()">
               <Icon name="sparkles"/>{{ readers?'读取素材中…':video?(o.mode==='edit'?'编辑视频':o.mode==='extend'?'延长视频':'生成视频'):'生成 '+o.count+' 张图片' }}
             </button>
@@ -275,21 +263,7 @@ onUnmounted(()=>{window.removeEventListener('beforeunload',warnLeave);task?.abor
             <p class="text-xs leading-5 text-gray-500 dark:text-gray-400">按所选渠道计费。作品和配置保存在本站，管理员可查看作品。</p>
           </div>
         </div>
-        <StudioGallery ref="gallery" :locked="locked" @restore="restore" @reference="reference">
-        <section v-show="busy || needsSave || id" ref="outputPanel" class="mb-3 flex min-w-0 flex-col items-center justify-center gap-3 rounded-xl bg-gray-50 p-3 dark:bg-dark-900">
-          <button v-if="needsSave && !saving" class="btn btn-primary" @click="archive">重新保存（不重新生成）</button>
-          <template v-if="result">
-            <video :src="result" controls playsinline class="max-h-[62vh] max-w-full rounded-xl" @error="error='暂时无法预览，请打开原视频查看'"/>
-            <a :href="result" target="_blank" rel="noreferrer noopener" download="video.mp4" class="btn btn-secondary"><Icon name="download"/>打开或下载视频</a>
-          </template>
-          <template v-else>
-            <div class="rounded-2xl bg-primary-500/10 p-5 text-primary-500"><Icon :name="busy?'refresh':video?'play':'sparkles'" :class="{ 'animate-spin':busy }" size="xl"/></div>
-          </template>
-          <p v-if="status" role="status" class="text-center text-sm">{{ status }}</p>
-          <p v-if="id" class="max-w-full break-all text-xs text-gray-500">任务编号 {{ id }}</p>
-          <button v-if="id && !busy && !result" class="btn btn-secondary" :disabled="locked" @click="run(true)">继续查询原任务</button>
-        </section>
-        </StudioGallery>
+        <StudioGallery ref="gallery" :locked="locked" @restore="restore" @reference="reference" @video="toVideo" @resume="resume"/>
     </div>
   </AppLayout>
 </template>

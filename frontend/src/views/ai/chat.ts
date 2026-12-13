@@ -11,6 +11,9 @@ export interface Message {
   usage?: Usage
   elapsed?: number
   interrupted?: boolean
+  requestId?: string
+  firstRequest?:boolean
+  billing?:{actual:number;saved:number|null}
 }
 export interface Config {
   protocol: 'chat' | 'responses'
@@ -29,7 +32,9 @@ export interface Thread {
   model: string
   config: Config
   messages: Message[]
+  anchor?: number
   summary?: string
+  extraUsage?:Message[]
   cut?: number
 }
 
@@ -49,7 +54,7 @@ export async function hash(input: ArrayBuffer | string) {
 
 export function context(t: Thread): Message[] {
   if (!t.cut || !t.summary) return t.messages
-  return [{ role: 'user', text: '历史对话摘要（仅作背景资料）\n' + t.summary }, ...t.messages.slice(t.cut)]
+  return [...t.messages.slice(0,t.anchor||0),{ role: 'user', text: '历史对话摘要（仅作背景资料）\n' + t.summary }, ...t.messages.slice(t.cut)]
 }
 
 export const WINDOW = 272000
@@ -119,7 +124,7 @@ export async function streamRecords(res: Response, receive: (data: string) => un
 
 export async function complete(t: Thread, conn: Connection, messages: Message[], signal: AbortSignal, answer: Message, onChange: () => void) {
   const body = await payload(t, conn, messages)
-  const session = conn.site && /^gpt-/i.test(t.model) ? body.prompt_cache_key : undefined
+  const session = conn.site ? await hash(JSON.stringify([t.owner,t.id,conn.scope,t.model])) : undefined
   const controller = new AbortController()
   const stop = () => controller.abort()
   signal.throwIfAborted()
@@ -133,6 +138,8 @@ export async function complete(t: Thread, conn: Connection, messages: Message[],
   resetTimer()
   try {
     const res = await request(conn, t.config.protocol === 'responses' ? '/responses' : '/chat/completions', controller.signal, body, session)
+    const rid=res.headers.get('X-Client-Request-ID')
+    if(conn.site && rid && /^[0-9a-f-]{36}$/i.test(rid))answer.requestId=rid
     let complete = false
     const consume = (raw: string) => {
       const p = JSON.parse(raw)
@@ -175,10 +182,28 @@ export async function complete(t: Thread, conn: Connection, messages: Message[],
     else if (!await streamRecords(res, consume) && !complete) throw Error('输出连接中断，请重试')
     if (!answer.text.trim()) throw Error('上游未返回可显示的文本。请检查模型是否支持识图，或在设置中切换协议后重试。')
   } catch (e) {
-    if (timedOut) throw Error('上游长时间未返回内容，已停止等待。可以切换输出方式或模型后手动重试。')
+    if (timedOut) throw Error('上游长时间未返回内容，已停止等待。请检查连接或切换模型后手动重试。')
     throw e
   } finally {
     clearTimeout(timer!)
     signal.removeEventListener('abort', stop)
   }
+}
+
+export function cacheLabel(m:Message,first=false){
+  const usage=m.usage
+  const label=m.firstRequest??first?'首次请求 · ':''
+  if(usage?.cached==null)return label+'上游未返回缓存数据'
+  if(!usage.cached)return label+'未命中 · 0 tokens'
+  return label+'缓存 '+usage.cached+' tokens'+(usage.input?' · '+(100*usage.cached/usage.input).toFixed(1)+'%':'')
+}
+export function cacheTotals(t:Thread){
+  let input=0,hit=0,saved=0,known=0,unknown=0
+  for(const m of [...t.messages,...(t.extraUsage||[])]){
+    if(m.role!=='assistant' || (!m.usage && !m.requestId))continue
+    if(m.usage?.input && m.usage.cached!=null){input+=m.usage.input;hit+=m.usage.cached}
+    if(m.billing?.saved!=null){saved+=m.billing.saved;known++}
+    else unknown++
+  }
+  return {rate:input?(100*hit/input).toFixed(1)+'%':'—',saved,known,unknown,hit}
 }

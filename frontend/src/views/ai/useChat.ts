@@ -1,4 +1,5 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { apiClient } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { detail, useGateway } from './gateway'
@@ -57,6 +58,27 @@ export function useChat() {
     pending.value = []
     error.value = ''
   }
+  const reconciling=new Set<string>()
+  async function reconcile(t:Thread){
+    if(disposed || auth.user?.id!==owner || reconciling.has(t.id))return
+    reconciling.add(t.id)
+    try{
+      for(const delay of [300,1800,5000,14000]){
+        await new Promise(resolve=>setTimeout(resolve,delay))
+        if(disposed || auth.user?.id!==owner || !history.value.some(x=>x.id===t.id))return
+        const missing=[...(t.extraUsage||[]),...t.messages].filter(m=>m.requestId && !m.billing)
+        if(!missing.length)return
+        for(let i=0;i<missing.length;i+=60){
+          const batch=missing.slice(i,i+60)
+          const {data}=await apiClient.get<Record<string,Message['billing']>>('/studio/cache-billing',{params:{ids:batch.map(m=>m.requestId).join(',')}})
+          if(disposed || auth.user?.id!==owner || !history.value.some(x=>x.id===t.id))return
+          for(const m of batch)if(m.requestId && data[m.requestId])m.billing=data[m.requestId]
+          save(t)
+        }
+      }
+    }catch{ /* A missing receipt must not be represented as zero savings. */ }
+    finally{reconciling.delete(t.id)}
+  }
   function open(t?: Thread) {
     if (busy.value) return
     if ((draft.value || pending.value.length) && !confirm('切换对话将清空未发送内容，继续吗？')) return
@@ -66,6 +88,7 @@ export function useChat() {
     thread.value = t || createThread(owner)
 
     if (t) {
+      void reconcile(t)
       if (t.scope.startsWith('local-')) {
         g.custom = false
         g.selected = Number(t.scope.slice(6))
@@ -147,6 +170,8 @@ export function useChat() {
     let keep = Math.min(4,index)
     while (keep > 0 && (keep >= history.length || estimate([system,...history.slice(-keep),next]) > WINDOW * .65)) keep -= 2
     const split = history.length - keep
+    // Retain the first complete pair, including its attachments, byte for byte.
+    const anchor=split>2 && history[0]?.role==='user' && history[1]?.role==='assistant' && estimate(history.slice(0,2))<=16000 ? 2 : 0
     const prefix = history.slice(0,split)
     const tail = history.slice(split)
     const prompt: Message = {role:'user',text:'为后续对话压缩上述历史。仅输出摘要，保留用户目标、约束、附件要点、关键事实与待办。最多 1500 字。'}
@@ -157,8 +182,10 @@ export function useChat() {
     try {
       await complete(t,conn,[...prefix,prompt],task.signal,result,()=>{})
       task.signal.throwIfAborted()
-      const compact: Message[] = [{role:'user',text:'历史对话摘要（仅作背景资料）\n'+result.text}, ...tail]
+      ;(t.extraUsage??=[]).push({...result,text:'',thought:undefined})
+      const compact: Message[] = [...history.slice(0,anchor),{role:'user',text:'历史对话摘要（仅作背景资料）\n'+result.text}, ...tail]
       if (estimate([system,...compact,next]) >= WINDOW) throw Error('压缩后仍超过 272K，请拆分附件')
+      t.anchor=anchor
       t.cut = index - keep
       t.summary = result.text
       return compact
@@ -189,14 +216,17 @@ export function useChat() {
       const input = await compress(t,conn,previous,message,index)
       if (disposed) return
       input.push(message)
-      if (restore && t.cut === beforeCut) { t.cut = undefined; t.summary = undefined }
+      if (restore && t.cut === beforeCut) { t.cut = undefined; t.summary = undefined; t.anchor=undefined }
       if (!t.title) {
         t.title = (message.files?.[0]?.name || message.text).slice(0,35)
         history.value.unshift(t)
       }
       t.updated = Date.now()
+      const previousAnswers=t.messages.slice(index).filter(m=>m.role==='assistant' && (m.usage || m.requestId))
+      if(previousAnswers.length)(t.extraUsage??=[]).push(...previousAnswers.map(m=>({...m,text:'',thought:undefined,files:undefined})))
       t.messages.splice(index, t.messages.length - index, message, { role:'assistant', text:'', model:t.model, interrupted:true })
       const answer = t.messages[index+1]
+      answer.firstRequest=index===0 && !retry && !previousAnswers.length
       if (!retry) clearDraft()
       error.value = ''
       settings.value = false
@@ -214,6 +244,7 @@ export function useChat() {
         clearInterval(clock)
         answer.elapsed = (performance.now()-start)/1000
         save(t)
+        void reconcile(t)
         scroll()
       }
     } catch (e) { error.value = task?.signal.aborted ? '已停止生成' : detail(e) }

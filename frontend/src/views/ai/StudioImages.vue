@@ -47,6 +47,17 @@ function pick(e: Event) {
   void add(Array.from(picker.files||[]))
   picker.value=''
 }
+const dragged=ref<number>()
+function move(index:number,to:number){
+  if(index===to || to<0 || to>=items.value.length)return
+  const copy=items.value.slice()
+  copy.splice(to,0,...copy.splice(index,1))
+  items.value=copy
+}
+function drop(e:DragEvent,to:number){
+  if(dragged.value!=null){move(dragged.value,to);dragged.value=undefined}
+  else void add(Array.from(e.dataTransfer?.files||[]))
+}
 function attach() {
   if (!validURL(url.value) || items.value.length>=props.max) {error.value='请填写有效的 HTTPS 地址';return}
   items.value=[...items.value,url.value]
@@ -62,9 +73,10 @@ function attach() {
       <button v-if="!png && items.length<max" type="button" class="ml-auto text-xs text-primary-600 dark:text-primary-400" @click="showURL=!showURL">{{ showURL?'收起':'使用链接' }}</button>
     </div>
     <div class="flex flex-wrap gap-2" @dragover.prevent @drop.prevent="add(Array.from($event.dataTransfer?.files||[]))">
-      <div v-for="(item,i) in items" :key="i" class="relative">
+      <div v-for="(item,i) in items" :key="i" class="relative" :draggable="items.length>1" @dragstart="dragged=i" @dragend="dragged=undefined" @dragover.prevent @drop.stop.prevent="drop($event,i)">
+        <button v-if="items.length>1" type="button" class="absolute bottom-0 left-0 z-10 rounded bg-black/70 px-1 text-[10px] text-white" :title="i?'置为主图':'拖拽调整顺序'" @click="move(i,0)">{{ i?'置顶':'主图' }}</button>
         <button type="button" class="block cursor-zoom-in rounded-lg" :aria-label="'放大预览'+title+(i+1)" @click="preview(i)">
-          <img :src="item" referrerpolicy="no-referrer" class="h-16 w-16 rounded-lg border object-cover dark:border-dark-600" :alt="title+(i+1)">
+          <img draggable="false" :src="item" referrerpolicy="no-referrer" class="h-16 w-16 rounded-lg border object-cover dark:border-dark-600" :alt="title+(i+1)">
         </button>
         <button type="button" class="absolute right-0 top-0 rounded-full bg-black/70 p-1 text-white" :aria-label="'移除'+title+(i+1)" @click="items=items.filter((_,idx)=>idx!==i)"><Icon name="x" size="xs"/></button>
       </div>

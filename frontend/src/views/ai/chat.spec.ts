@@ -2,11 +2,41 @@
 import { describe, expect, it, vi } from 'vitest'
 vi.mock('@/api/keys', () => ({}))
 vi.mock('@/stores/auth', () => ({}))
-import { complete, payload, context, createThread, readUsage, streamRecords, type Message } from './chat'
+import { cacheTotals,cacheLabel,complete, payload, context, createThread, readUsage, streamRecords, type Message } from './chat'
 import { relayBase } from './gateway'
 
 const c = { base: 'https://relay.example/v1', key: 'demo', site: false, scope: 'test' }
 describe('chat', () => {
+  it('separates cache states and weights totals by tokens, including paid summaries',()=>{
+    const t=createThread(3)
+    const m:Message={role:'assistant',text:'',firstRequest:true,usage:{input:120,cached:0},billing:{actual:1,saved:0}}
+    expect(cacheLabel(m)).toContain('首次请求')
+    expect(cacheLabel({...m,firstRequest:false})).toContain('未命中')
+    expect(cacheLabel({...m,usage:undefined})).toContain('未返回')
+    t.messages=[m,{...m,usage:{input:2000},billing:undefined}]
+    t.extraUsage=[{...m,usage:{input:880,cached:500},billing:{actual:1,saved:.3}}]
+    expect(cacheTotals(t)).toEqual({saved:.3,known:2,unknown:1,rate:'50.0%',hit:500})
+  })
+  it('preserves the attachment prefix and routing header across compaction',async()=>{
+    const t=createThread(2)
+    t.model='grok-4'
+    t.messages=[{role:'user',text:'hello',files:[{name:'a',hash:'1',text:'data'}]},{role:'assistant',text:'ok'},{role:'user',text:'old'},{role:'assistant',text:'old'}]
+    const conn={...c,site:true,base:'https://example.org/v1'}
+    vi.stubGlobal('location',{origin:'https://example.org'})
+    const mock=vi.fn().mockImplementation(()=>Promise.resolve(Response.json({output_text:'ok'})))
+    vi.stubGlobal('fetch',mock)
+    try{
+      const run=()=>complete(t,conn,context(t),new AbortController().signal,{role:'assistant',text:''},()=>{})
+      await run()
+      t.anchor=2;t.cut=4;t.summary='summary'
+      await run()
+      const [a,b]=mock.mock.calls.map(call=>call[1])
+      expect(a.headers.session_id).toBeTruthy()
+      expect(a.headers.session_id).toBe(b.headers.session_id)
+      expect(JSON.parse(a.body).input.slice(0,2)).toEqual(JSON.parse(b.body).input.slice(0,2))
+      expect(JSON.parse(b.body).input).toHaveLength(3)
+    }finally{vi.unstubAllGlobals()}
+  })
   it('keeps the first turn stable and avoids duplicating attachments', async () => {
     const t = createThread(7)
     expect(t.config.protocol).toBe('responses')

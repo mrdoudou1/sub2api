@@ -7,10 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/tidwall/gjson"
 	"image"
 	"image/png"
 	"mime/multipart"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +54,9 @@ func TestStudioGallery(t *testing.T) {
 	defer db.Exec("DROP SCHEMA " + ns + " CASCADE")
 	schema, err := os.ReadFile("../../migrations/253_studio_generations.sql")
 	require.NoError(t, err)
+	more, err := os.ReadFile("../../migrations/254_studio_library.sql")
+	require.NoError(t, err)
+	schema = append(schema, more...)
 	_, err = db.Exec("CREATE TABLE users(id bigint primary key,email text); INSERT INTO users VALUES (1,'a'),(2,'b');" + string(schema))
 	require.NoError(t, err)
 	h := NewStudioHandler(db)
@@ -70,6 +75,8 @@ func TestStudioGallery(t *testing.T) {
 	r.GET("/config/:id", h.Settings)
 	r.DELETE("/s/:id", h.Delete)
 	r.GET("/admin", h.AdminList)
+	r.DELETE("/admin/:id", h.AdminDelete)
+	r.DELETE("/admin/:id/:file", h.AdminDeleteFile)
 	r.GET("/admin/:id/:file", h.AdminFile)
 	var body, photo bytes.Buffer
 	require.NoError(t, png.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 12, 10))))
@@ -104,12 +111,21 @@ func TestStudioGallery(t *testing.T) {
 	require.NotContains(t, call("GET", "/s?user_id=1", 200), "hello")
 	call("GET", "/admin", 403)
 	call("GET", "/admin/"+id+"/0", 403)
+	call("DELETE", "/admin/"+id, 403)
+	call("DELETE", "/admin/"+id+"/0", 403)
 	call("GET", "/s/"+id+"/0", 404)
 	call("GET", "/config/"+id, 404)
 	call("DELETE", "/s/"+id, 404)
 	role = "admin"
 	require.Contains(t, call("GET", "/admin", 200), "hello")
 	require.Equal(t, photo.String(), call("GET", "/admin/"+id+"/0", 200))
+	call("DELETE", "/admin/"+id+"/0", 200)
+	require.NoFileExists(t, filepath.Join(h.root, id, "0.png"))
+	require.NoFileExists(t, filepath.Join(h.root, id, "poster.jpg"))
+	call("DELETE", "/admin/"+id+"/0", 409)
+	call("GET", "/admin/"+id+"/0?slot=0", 409)
+	require.Equal(t, photo.String(), call("GET", "/admin/"+id+"/0?slot=1", 200))
+	call("GET", "/admin/"+id+"/1", 404)
 	call("DELETE", "/s/"+id, 404)
 	owner = 1
 	call("DELETE", "/s/"+id, 200)
@@ -131,8 +147,10 @@ func TestStudioGallery(t *testing.T) {
 	owner = 2
 	call("GET", "/s/"+id+"/0", 404)
 	call("DELETE", "/s/"+id, 404)
+	call("DELETE", "/admin/"+id, 200)
+	require.NoDirExists(t, filepath.Join(h.root, id))
 	owner = 1
-	call("DELETE", "/s/"+id, 200)
+	call("GET", "/s/"+id+"/0", 404)
 	entries, err := os.ReadDir(h.root)
 	require.NoError(t, err)
 	require.Empty(t, entries)
@@ -210,12 +228,17 @@ func testBackgroundImages(t *testing.T, h *StudioHandler, r *gin.Engine, photo [
 	req := uuid.NewString()
 	id := submit(req, 1, 202, false)
 	require.Equal(t, id, submit(req, 1, 202, false))
-	require.Contains(t, get("GET", "/s", 200), "running")
+	require.Eventually(t, func() bool { return strings.Contains(get("GET", "/s", 200), "running") }, 2*time.Second, 10*time.Millisecond)
+	for i := 0; i < 3; i++ {
+		submit(uuid.NewString(), 1, 202, false)
+	}
+	require.Contains(t, get("GET", "/s", 200), "queued")
 	get("DELETE", "/s/"+id, 404)
 	get("GET", "/s/"+id+"/0", 404)
 	close(release)
 	require.Eventually(t, func() bool { return len(h.jobs) == 0 }, 5*time.Second, 10*time.Millisecond)
-	require.EqualValues(t, 1, calls.Load())
+	require.EqualValues(t, 4, calls.Load())
+	testStudioVideo(t, h, r, gateway, get, id)
 	require.Contains(t, get("GET", "/s", 200), "done")
 	require.Contains(t, get("GET", "/config/"+id, 200), "changed")
 	require.NotContains(t, get("GET", "/config/"+id, 200), "owned-secret")
@@ -228,4 +251,89 @@ func testBackgroundImages(t *testing.T, h *StudioHandler, r *gin.Engine, photo [
 	_, msg := j.consume(context.Background(), strings.NewReader("data: {\"b64_json\":\""+b64+"\"}\n\ndata: [DONE]\n"), 200)
 	require.Empty(t, msg)
 	require.Len(t, j.info.Files, 1)
+}
+func testStudioVideo(t *testing.T, h *StudioHandler, r, gateway *gin.Engine, get func(string, string, int) string, imageID string) {
+	r.PATCH("/organize", h.Organize)
+	r.GET("/categories", h.Categories)
+	r.GET("/billing", h.CacheBilling)
+	r.GET("/api/v1/studio-input/:id/source.mp4", h.SourceVideo)
+	h.SetPublicBase("https://example.org")
+	update := func(ids []string, status int) {
+		raw, _ := json.Marshal(gin.H{"ids": ids, "category": "travel", "favorite": true})
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("PATCH", "/organize", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		require.Equal(t, status, w.Code)
+	}
+	update([]string{imageID, uuid.NewString()}, 404)
+	require.NotContains(t, get("GET", "/categories", 200), "travel")
+	update([]string{imageID}, 200)
+	require.Contains(t, get("GET", "/categories", 200), "travel")
+	require.Contains(t, get("GET", "/s?favorite=true&category=travel&q=hello", 200), imageID)
+	require.NotContains(t, get("GET", "/s?q=nomatch", 200), imageID)
+	rid := uuid.NewString()
+	_, err := h.db.Exec(`CREATE TABLE usage_logs(request_id text,user_id bigint,actual_cost numeric,total_cost numeric,billing_type int,billing_mode text,input_tokens integer,input_cost numeric,cache_read_tokens integer,cache_read_cost numeric,image_input_tokens integer,cache_creation_tokens integer,long_context_billing_applied boolean,rate_multiplier numeric)`)
+	require.NoError(t, err)
+	_, err = h.db.Exec(`INSERT INTO usage_logs VALUES ($1,1,0.11,1.1,0,'token',1000,1,500,0.1,0,0,false,0.1)`, "client:"+rid)
+	require.NoError(t, err)
+	require.InDelta(t, 0.04, gjson.Get(get("GET", "/billing?ids="+rid, 200), "data."+rid+".saved").Float(), 1e-9)
+	video := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42")
+	var posts atomic.Int32
+	link := make(chan string, 1)
+	release := make(chan struct{})
+	gateway.POST("/v1/videos/extensions", func(c *gin.Context) {
+		posts.Add(1)
+		data, _ := c.GetRawData()
+		link <- gjson.GetBytes(data, "video.url").String()
+		<-release
+		c.JSON(200, gin.H{"request_id": "video-job", "status": "pending", "progress": 30})
+	})
+	gateway.GET("/v1/videos/video-job", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "done", "video": gin.H{"url": "/v1/videos/video-job/content"}})
+	})
+	gateway.GET("/v1/videos/video-job/content", func(c *gin.Context) { c.Data(200, "video/mp4", video) })
+	var body bytes.Buffer
+	f := multipart.NewWriter(&body)
+	raw, _ := json.Marshal(gin.H{"owner": 1, "keyId": 1, "request": uuid.NewString(), "options": gin.H{"model": "grok-imagine-video", "kind": "video", "mode": "extend", "duration": 5, "count": 1, "prompt": "more", "localVideo": true, "timeout": 1}})
+	require.NoError(t, f.WriteField("relay", "{}"))
+	require.NoError(t, f.WriteField("settings", string(raw)))
+	require.NoError(t, f.WriteField("body", `{"model":"grok-imagine-video","prompt":"more","video":{"url":""}}`))
+	p, e := f.CreateFormFile("source", "movie.mp4")
+	require.NoError(t, e)
+	_, e = p.Write(video)
+	require.NoError(t, e)
+	require.NoError(t, f.Close())
+	req := httptest.NewRequest("POST", "/images", &body)
+	req.Header.Set("Content-Type", f.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, 202, w.Code, w.Body.String())
+	id := gjson.Get(w.Body.String(), "data.id").String()
+	var rawURL string
+	select {
+	case rawURL = <-link:
+	case <-time.After(time.Second):
+		t.Fatal("video submission timed out")
+	}
+	u, e := url.Parse(rawURL)
+	require.NoError(t, e)
+	require.Equal(t, string(video), get("GET", u.RequestURI(), 200))
+	get("GET", u.Path, 404)
+	close(release)
+	require.Eventually(t, func() bool { return len(h.jobs) == 0 }, 6*time.Second, 10*time.Millisecond)
+	get("GET", u.RequestURI(), 404)
+	require.Equal(t, string(video), get("GET", "/s/"+id+"/0", 200))
+	// Simulate a crash after submission. A fresh handler must poll only.
+	j := studioJob{id: id, h: h, dir: filepath.Join(h.root, id), checkpoint: studioCheckpoint{Sent: true, Created: time.Now(), Timeout: time.Minute, Interval: time.Millisecond, Path: "/videos/extensions", Task: "video-job", Headers: map[string][]string{}, Base: "http://studio.local/v1"}}
+	require.NoError(t, j.persist())
+	require.NoError(t, os.Remove(filepath.Join(j.dir, "0.mp4")))
+	_, err = h.db.Exec(`UPDATE studio_generations SET summary='{"state":"running","files":[],"count":1}' WHERE id=$1`, id)
+	require.NoError(t, err)
+	h2 := NewStudioHandler(h.db)
+	h2.root = h.root
+	h2.BindImageGateway(gateway, studioFakeKeys{})
+	require.Eventually(t, func() bool { return len(h2.jobs) == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, string(video), get("GET", "/s/"+id+"/0", 200))
+	require.EqualValues(t, 1, posts.Load())
 }

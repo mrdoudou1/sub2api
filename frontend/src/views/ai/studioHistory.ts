@@ -4,13 +4,15 @@ import type { ImageResult } from './media'
 import DOMPurify from 'dompurify'
 
 export interface Work {
+  favorite?:boolean; category?:string
   id: string
   kind: Kind
   created_at: string
   user_id: number
   email?: string
   summary: {
-    state?:'running'|'done'|'failed'; message?:string; count?:number; preview?:number
+    slots?:number[]
+    state?:'queued'|'running'|'saving'|'done'|'failed'; progress?:number; resumable?:boolean; message?:string; count?:number; preview?:number
     model: string; prompt: string; files: string[]; poster: boolean
     size: string; duration: number; quality: string; elapsed: number
   }
@@ -31,8 +33,8 @@ export function workPath(admin:boolean) { return admin?'/admin/studio':'/studio'
 export async function readSettings(id:string) {
   return (await apiClient.get<Snapshot>('/studio/'+id+'/settings',{timeout:90000})).data
 }
-export async function workFile(admin:boolean,id:string,index:number|'poster'|'preview',signal?:AbortSignal) {
-  return (await apiClient.get<Blob>(workPath(admin)+'/'+id+'/files/'+index,{responseType:'blob',timeout:120000,signal})).data
+export async function workFile(admin:boolean,id:string,index:number|'poster'|'preview'|'source',signal?:AbortSignal,slot?:number) {
+  return (await apiClient.get<Blob>(workPath(admin)+'/'+id+'/files/'+index,{responseType:'blob',timeout:120000,signal,params:{slot}})).data
 }
 export async function previewURL(blob: Blob) {
   if(blob.type.includes('svg')) {
@@ -89,7 +91,7 @@ export async function saveWork(snapshot:Snapshot,images:ImageResult[],video:stri
   }
   await apiClient.post('/studio',form,{headers:{'Content-Type':'multipart/form-data'},signal,timeout:180000})
 }
-function download(blob:Blob,name:string) {
+export function download(blob:Blob,name:string) {
   const a=document.createElement('a')
   a.href=URL.createObjectURL(blob)
   a.download=name
@@ -101,11 +103,11 @@ export async function downloadWork(admin:boolean,row:Work,index?:number) {
   const base='studio-'+row.id.slice(0,8)
   if(files.length===1 || index!=null) {
     const i=index??0
-    download(await workFile(admin,row.id,i),base+'-'+(i+1)+'.'+files[i])
+    download(await workFile(admin,row.id,i,undefined,row.summary.slots?.[i]??i),base+'-'+(i+1)+'.'+files[i])
     return
   }
   const {zipSync}=await import('fflate')
   const entries:Record<string,Uint8Array>={}
-  for(let i=0;i<files.length;i++) entries[(i+1)+'.'+files[i]]=new Uint8Array(await (await workFile(admin,row.id,i)).arrayBuffer())
+  for(let i=0;i<files.length;i++) entries[(i+1)+'.'+files[i]]=new Uint8Array(await (await workFile(admin,row.id,i,undefined,row.summary.slots?.[i]??i)).arrayBuffer())
   download(new Blob([zipSync(entries,{level:0}).slice().buffer],{type:'application/zip'}),base+'.zip')
 }

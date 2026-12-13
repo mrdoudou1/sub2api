@@ -7,12 +7,13 @@ import ConnectionBar from './ConnectionBar.vue'
 import AnswerText from './AnswerText.vue'
 import { accepted } from './attachments'
 import { useChat } from './useChat'
-import type { Attachment } from './chat'
+import {cacheLabel,cacheTotals,type Attachment} from './chat'
 
 const { g, thread, error, warning, draft, pending, search, sending, compressing, reading, busy, editing, queued, elapsed, away, scroll, measureScroll,
   historyOpen, settings, scroller, box, sorted, tokens, save, open, remove, rename, download,
   files, edit, clearDraft, send, stop, copy } = useChat()
 const connections = ref(false)
+const totals=computed(()=>cacheTotals(thread.value))
 const empty = computed(() => !thread.value.messages.length)
 const connectionTitle = computed(() => {
   if (!g.custom) return g.current?.name || (g.ready ? '选择密钥' : '读取中…')
@@ -108,7 +109,9 @@ function enter(e: KeyboardEvent) {
                 <div v-if="m.elapsed!==undefined" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
                   <span v-if="m.interrupted" class="text-amber-600">未完成</span>
                   <span>输入 {{ m.usage?.input ?? '—' }} · 输出 {{ m.usage?.output ?? '—' }} tokens</span>
-                  <span class="text-emerald-600 dark:text-emerald-400">缓存命中 {{ m.usage?.cached ?? '未提供' }}{{ m.usage?.input && m.usage.cached != null ? ' (' + (100*m.usage.cached/m.usage.input).toFixed(1)+'%)' : '' }}</span>
+                  <span class="text-emerald-600 dark:text-emerald-400">{{ cacheLabel(m,i===1) }}</span>
+                  <span v-if="m.billing">实扣 {{ '$'+m.billing.actual.toFixed(6) }} · {{ m.billing.saved==null?'节省金额无法核算':'节省 $'+m.billing.saved.toFixed(6) }}</span>
+                  <span v-else-if="m.requestId">账单待核对</span>
                   <span>{{ m.elapsed.toFixed(1) }}s</span>
                 </div>
               </div>
@@ -123,6 +126,10 @@ function enter(e: KeyboardEvent) {
         <footer class="relative mx-auto w-full max-w-[812px] shrink-0 space-y-2 p-3 md:px-6" :class="{'home-compose':empty}">
           <button v-if="!empty && away" title="回到最新消息" class="btn btn-secondary absolute -top-10 left-1/2 -translate-x-1/2 !rounded-full !p-2" @click="scroll(true)"><Icon name="arrowDown" size="sm"/></button>
           <p v-if="warning || error"  role="alert" class="text-xs text-amber-600 [overflow-wrap:anywhere]">{{ error || warning }}</p>
+          <div v-if="!empty" class="flex flex-wrap justify-center gap-x-3 py-1 text-[11px] text-gray-500 dark:text-gray-400" title="按有缓存数据的输入 Token 加权，含重试和摘要。节省为账单普通输入单价与缓存费用之差，按实际倍率计算。无法核算的账单不计入。">
+            <span>累计缓存 {{ totals.hit.toLocaleString() }} tokens · 命中率 {{ totals.rate }}</span>
+            <span>{{ totals.known?'已核算节省 $'+totals.saved.toFixed(6):'暂无可核算账单' }}{{ totals.unknown?' · '+totals.unknown+' 笔未核算':'' }}</span>
+          </div>
           <p v-if="compressing" role="status" class="text-xs text-gray-500">正在压缩历史，完成后自动发送…</p>
           <div class="rounded-[24px] border border-gray-200 bg-white p-2.5 shadow-[0_2px_10px_#0f172a0b] focus-within:border-gray-400 dark:border-dark-600 dark:bg-dark-800" @dragover.prevent @drop.prevent="files($event.dataTransfer?.files)">
             <div v-if="editing!==undefined" class="mb-2 text-xs">编辑提问 <button class="underline" @click="clearDraft">取消</button></div>

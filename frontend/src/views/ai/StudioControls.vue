@@ -1,11 +1,30 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, watch, ref, onUnmounted } from 'vue'
+import MaskEditor from './MaskEditor.vue'
 import StudioImages from './StudioImages.vue'
 import { advancedVideo, extra, hasAdvancedQuality, hasRefs, isClassic, isGPT2, isV15,
   largeSizes, sizeLabel, ratios, sizes, wide, type MediaOptions } from './mediaOptions'
 
 const o=defineModel<MediaOptions>({required:true})
 const props=defineProps<{custom:boolean}>()
+const sourceVideo=defineModel<File>('sourceVideo')
+const sourceURL=ref('')
+const sourceError=ref('')
+watch(sourceVideo,file=>{
+  if(sourceURL.value)URL.revokeObjectURL(sourceURL.value)
+  sourceURL.value=file?URL.createObjectURL(file):''
+},{immediate:true})
+onUnmounted(()=>{if(sourceURL.value)URL.revokeObjectURL(sourceURL.value)})
+function chooseSource(e:Event){
+ const input=e.target as HTMLInputElement
+ const file=input.files?.[0]
+ input.value=''
+ if(!file)return
+ if(file.size>128*1024*1024 || !file.name.toLowerCase().endsWith('.mp4')){sourceError.value='请选择不超过 128 MB 的 MP4';return}
+ sourceError.value=''
+ sourceVideo.value=file
+ o.value.videoUrl=''
+}
 const emit=defineEmits<{reading:[active:boolean]}>()
 const video=computed(()=>o.value.kind==='video')
 const gpt=computed(()=>o.value.kind==='gpt')
@@ -35,6 +54,7 @@ watch(()=>o.value.format,format=>{
   if (!['png','webp'].includes(format) && o.value.background==='transparent') o.value.background=''
   if (format==='gif') o.value.overlay=[]
 })
+watch(()=>[o.value,o.value.images[0]] as const,([current,v],[prior,prev])=>{if(current===prior && prev && v!==prev)o.value.overlay=[]})
 watch(hasSource,on=>{if(!on) o.value.overlay=[]})
 watch(qualities,list=>{if(!list.includes(o.value.quality)) o.value.quality=''})
 watch(aspects,list=>{if(!list.includes(o.value.aspect)) o.value.aspect=list[0]})
@@ -92,6 +112,7 @@ function addFrame() {
       <StudioImages v-model="o.images" title="参考图（可选）" :max="gpt?16:custom && o.protocol==='grok2api'?8:5" @reading="reading"/>
       <p v-if="hasSource" class="hint">已切换到图片编辑接口，第一张为主图。请使用支持编辑的模型。</p>
       <div v-if="gpt && hasSource && o.format!=='gif'" class="space-y-3">
+        <MaskEditor :source="o.images[0]" @apply="mask=>{o.overlayType='mask';o.overlay=[mask]}"/>
         <div class="pair">
           <label v-if="!isGPT2(o)">输入保真度<select v-model="o.fidelity" class="input"><option value="">默认</option><option value="low">低</option><option v-if="!o.model.includes('mini')" value="high">高</option></select></label>
           <label v-if="hasAdvancedQuality(o)">叠加方式<select v-model="o.overlayType" class="input"><option value="mask">局部蒙版</option><option value="markup">图片标注</option></select></label>
@@ -113,8 +134,16 @@ function addFrame() {
       <label v-if="!classic">视频任务
         <select v-model="o.mode" class="input"><option value="generate">生成视频</option><option value="edit">编辑视频</option><option value="extend">延长视频</option></select>
       </label>
-      <label v-if="o.mode!=='generate'">源视频地址<input v-model.trim="o.videoUrl" type="url" class="input" placeholder="https://…/video.mp4"></label>
-      <p v-if="o.mode!=='generate'" class="hint">请使用上游能直接访问的视频链接。编辑沿用原片时长，延长时只设置新增秒数。</p>
+      <div v-if="o.mode!=='generate'" class="space-y-2">
+        <label v-if="!sourceVideo">源视频地址<input v-model.trim="o.videoUrl" type="url" class="input" placeholder="https://…/video.mp4"></label>
+        <video v-if="sourceURL" :src="sourceURL" controls playsinline class="max-h-52 w-full rounded-xl"/>
+        <div class="flex items-center gap-2">
+          <label class="btn btn-secondary cursor-pointer">{{ sourceVideo?'替换视频':'上传本地 MP4' }}<input hidden type="file" accept="video/mp4,.mp4" @change="chooseSource"></label>
+          <button v-if="sourceVideo" class="text-xs" @click="sourceVideo=undefined">移除视频</button>
+        </div>
+        <p v-if="sourceError" role="alert">{{ sourceError }}</p>
+        <p class="hint">本地 MP4 最多 128 MB，随作品保存，生成期间通过限时链接提供给上游。延长时只设置新增秒数。</p>
+      </div>
       <div class="pair">
         <label v-if="o.mode!=='edit'">{{ o.mode==='extend'?'延长时长':'视频时长' }}
           <select v-model="o.duration" class="input"><option v-for="n in maxSeconds" :key="n" :value="n" :disabled="o.mode==='extend' && n<2">{{ n }} 秒</option></select>

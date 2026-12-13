@@ -36,7 +36,7 @@ export async function request(conn: Connection, path: string, signal: AbortSigna
   const response = await fetch(conn.base + path, {
     method: body ? 'POST' : 'GET', signal, credentials: 'omit', redirect: 'error',
     referrerPolicy: 'no-referrer', cache: 'no-store',
-    headers: { ...(conn.site && session && { 'session_id': session, 'conversation_id': session }), Authorization: 'Bearer ' + conn.key, ...(body && { 'Content-Type': 'application/json' }) },
+    headers: { ...(conn.site && session && { 'session_id': session, 'X-Session-Id':session, 'conversation_id': session }), Authorization: 'Bearer ' + conn.key, ...(body && { 'Content-Type': 'application/json' }) },
     body: body ? JSON.stringify(body) : undefined
   })
   if (!response.ok) {

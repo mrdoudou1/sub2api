@@ -38,6 +38,7 @@ export interface MediaOptions {
   first: string[]
   last: string[]
   keyframes: {images: string[]; time: number}[]
+  localVideo?:boolean
   videoUrl: string
   preset: string
   interval: number
@@ -169,7 +170,7 @@ export function mediaRequest(o: MediaOptions): {path:string; body: Record<string
     o.mode==='extend'||(!isV15(o)&&o.images.length>0)?10:15,'视频时长')
   if (o.mode!=='generate') {
     if (o.protocol==='grok2api' && isV15(o)) throw Error('Grok2API 编辑和延长请使用 grok-imagine-video 模型')
-    if (!validURL(o.videoUrl)) throw Error('请提供 HTTPS 源视频地址')
+    if (!o.localVideo && !validURL(o.videoUrl)) throw Error('请提供 HTTPS 源视频地址')
     return {path:o.mode==='edit'?'/videos/edits':'/videos/extensions',
       body:{...common,video:{url:o.videoUrl},...(duration && {duration})}}
   }
