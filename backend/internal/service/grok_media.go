@@ -185,6 +185,10 @@ func parseGrokMediaJSONRequest(body []byte, info *GrokMediaRequestInfo) {
 	appendJSONImageURLs(gjson.GetBytes(body, "image"))
 	appendJSONImageURLs(gjson.GetBytes(body, "images"))
 	appendJSONImageURLs(gjson.GetBytes(body, "reference_images"))
+	appendJSONImageURLs(gjson.GetBytes(body, "last_frame"))
+	for _, frame := range gjson.GetBytes(body, "keyframes").Array() {
+		appendJSONImageURLs(frame.Get("image"))
+	}
 	info.MaskImageURL = extractGrokMediaImageURL(gjson.GetBytes(body, "mask"))
 }
 
@@ -863,7 +867,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, err
 	}
 
-	contentURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
+	contentURL, err := grokVideoDownloadTarget(statusBody, requestID)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, err
@@ -938,6 +942,21 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		result.VideoDurationSeconds = billed.VideoDurationSeconds
 	}
 	return result, nil
+}
+
+// Grok2API v3 may publish an asset URL in the status response. The asset host
+// is untrusted. Ignore that URL and use the configured account's authenticated
+// /videos/{requestID}/content endpoint, just as for a protected relay response.
+func grokVideoDownloadTarget(body []byte, requestID string) (string, error) {
+	raw := strings.TrimSpace(gjson.GetBytes(body, "video.url").String())
+	if u, err := url.Parse(raw); err == nil && u.User == nil {
+		const prefix = "/v1/media/videos/"
+		if asset, found := strings.CutPrefix(u.Path, prefix); found && asset != "" &&
+			asset != "." && asset != ".." && !strings.ContainsAny(asset, "/\\") {
+			return "", nil
+		}
+	}
+	return grokMediaSignedVideoContentURL(body, requestID)
 }
 
 func grokMediaSignedVideoContentURL(body []byte, requestID string) (string, error) {
