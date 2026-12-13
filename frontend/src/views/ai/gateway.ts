@@ -25,12 +25,12 @@ export function detail(e: unknown) {
     e instanceof Error ? e.message : '请求失败'
 }
 
-export async function request(conn: Connection, path: string, signal: AbortSignal, body?: object) {
+export async function request(conn: Connection, path: string, signal: AbortSignal, body?: object, session?: string) {
   if (!conn.key || (conn.site && conn.base !== location.origin + '/v1')) throw Error('无效的连接')
   const response = await fetch(conn.base + path, {
     method: body ? 'POST' : 'GET', signal, credentials: 'omit', redirect: 'error',
     referrerPolicy: 'no-referrer', cache: 'no-store',
-    headers: { Authorization: 'Bearer ' + conn.key, ...(body && { 'Content-Type': 'application/json' }) },
+    headers: { ...(conn.site && session && { 'session_id': session, 'conversation_id': session }), Authorization: 'Bearer ' + conn.key, ...(body && { 'Content-Type': 'application/json' }) },
     body: body ? JSON.stringify(body) : undefined
   })
   if (!response.ok) {

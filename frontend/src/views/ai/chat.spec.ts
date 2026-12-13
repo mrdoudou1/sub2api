@@ -9,25 +9,29 @@ const c = { base: 'https://relay.example/v1', key: 'demo', site: false, scope: '
 describe('chat', () => {
   it('keeps the first turn stable and avoids duplicating attachments', async () => {
     const t = createThread(7)
+    expect(t.config.protocol).toBe('responses')
+    t.config.protocol = 'chat'
     t.model = 'gpt'
     t.config.system = 'System'
     const files = [{hash:'a',name:'test',text:'only once'},{hash:'b',name:'photo',image:'data:image/png;base64,abc'}]
     const input: Message[] = [{role:'user',text:'first',files}]
     const a = await payload(t,c,input)
     const b = await payload(t,c,[...input,{role:'assistant',text:'answer'},{role:'user',text:'again',files}])
-    expect(a.stream).toBe(false)
-    expect(a).not.toHaveProperty('stream_options')
+    expect(a.stream).toBe(true)
+    expect(a.stream_options?.include_usage).toBe(true)
     expect(b.prompt_cache_key).toEqual(a.prompt_cache_key)
     expect(b.messages?.slice(0,2)).toEqual(a.messages)
     expect(b.messages?.[3].content).toEqual('again')
     expect(JSON.stringify(b)).not.toContain(c.key)
     expect((await payload(t,{...c,scope:'other'}, input)).prompt_cache_key).not.toBe(a.prompt_cache_key)
+    t.config.protocol = 'responses'
+    expect((await payload(t,c,input)).prompt_cache_key).toEqual(a.prompt_cache_key)
     t.model = 'other'
     expect((await payload(t,c,input)).prompt_cache_key).not.toBe(a.prompt_cache_key)
     t.config.protocol = 'responses'
     t.config.cache = false
     const r = await payload(t,c,input)
-    expect(r.stream).toBe(false)
+    expect(r.stream).toBe(true)
     expect(r.input?.[1].content).toContainEqual({type:'input_image',image_url:files[1].image})
     expect(r.prompt_cache_key).toBeUndefined()
   })
@@ -37,11 +41,13 @@ describe('chat', () => {
     t.summary = 'summary'
     t.cut = 2
     expect(context(t)).toHaveLength(2)
-    t.config.mode = 'full'
+    t.cut = undefined
     expect(context(t)).toHaveLength(3)
   })
   it('returns a full reply for an image plus text, including array content', async () => {
     const t = createThread(1)
+    expect(t.config.protocol).toBe('responses')
+    t.config.protocol = 'chat'
     t.model = 'gpt'
     t.config.effort = 'high'
     const input: Message[] = [{ role:'user', text:'Describe', files:[{name:'test.png',hash:'img',image:'data:image/png;base64,AA=='}] }]
@@ -52,9 +58,9 @@ describe('chat', () => {
       await complete(t,c,input,new AbortController().signal,result,()=>{})
       expect(result.text).toBe('visible')
       const data = JSON.parse(mock.mock.calls[0][1].body)
-      expect(data).toMatchObject({stream:false, reasoning_effort:'high'})
+      expect(data).toMatchObject({stream:true, reasoning_effort:'high'})
       expect(data.messages[0].content.map((x:{type:string})=>x.type)).toEqual(['text','image_url'])
-      t.config.output='stream'
+      t.config.protocol='responses'
       expect((await payload(t,c,input)).stream).toBe(true)
     } finally { vi.unstubAllGlobals() }
   })

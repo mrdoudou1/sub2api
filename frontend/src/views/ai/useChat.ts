@@ -2,7 +2,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { detail, useGateway } from './gateway'
-import { complete, context, createThread, estimate, type Attachment, type Message, type Thread } from './chat'
+import { WINDOW, COMPRESS_AT, complete, context, createThread, estimate, type Attachment, type Message, type Thread } from './chat'
 import { loadThreads, persist } from './history'
 import { parseFile } from './attachments'
 
@@ -38,11 +38,6 @@ export function useChat() {
   const sorted = computed(() => history.value.filter(t => t.title.toLowerCase().includes(search.value.trim().toLowerCase()))
     .sort((a,b) => Number(b.pinned) - Number(a.pinned) || b.updated - a.updated))
   const tokens = computed(() => estimate([{ role:'user', text:thread.value.config.system }, ...context(thread.value), { role:'user', text:draft.value, files:pending.value }]))
-  const needSummary = computed(() => {
-    const t = thread.value
-    return t.messages.length - (t.cut || 0) > 6 && t.config.mode !== 'full' &&
-      (t.config.mode === 'economy' || tokens.value >= t.config.limit * 0.8)
-  })
   let task: AbortController | undefined
   let disposed = false
   function save(t = thread.value, remove = false) {
@@ -69,7 +64,7 @@ export function useChat() {
     save()
     settings.value = false
     thread.value = t || createThread(owner)
-    thread.value.config.output ??= 'auto'
+
     if (t) {
       if (t.scope.startsWith('local-')) {
         g.custom = false
@@ -141,30 +136,33 @@ export function useChat() {
     if (!g.model.trim()) throw Error('请选择或输入模型 ID')
     if (t.scope && conn.scope !== t.scope && !confirm('连接已变更。将把本次对话历史及附件发送至 ' + conn.base + '，确定继续？')) return
     if (t.config.temperature !== '' && (t.config.temperature < 0 || t.config.temperature > 2)) throw Error('温度应在 0 至 2 之间')
-    if (!t.config.limit || t.config.limit < 1000) throw Error('请设置有效的上下文预算')
     t.scope = conn.scope
     t.model = g.model.trim()
     return conn
   }
-  async function summarize() {
-    if (busy.value || !confirm('将调用当前模型生成摘要，产生一次额外计费。后续保留摘要和最近两轮，原始消息仍在本地，可切换完整模式恢复。')) return
-    const t = thread.value
+  async function compress(t: Thread, conn: ReturnType<typeof validate>, history: Message[], next: Message, index: number) {
+    const system: Message = {role:'user', text:t.config.system}
+    if (!conn || estimate([system,next]) >= WINDOW) throw Error('单条消息或附件超过 272K，请拆分后发送')
+    if (!history.length || estimate([system,...history,next]) < COMPRESS_AT) return history
+    let keep = Math.min(4,index)
+    while (keep > 0 && (keep >= history.length || estimate([system,...history.slice(-keep),next]) > WINDOW * .65)) keep -= 2
+    const split = history.length - keep
+    const prefix = history.slice(0,split)
+    const tail = history.slice(split)
+    const prompt: Message = {role:'user',text:'为后续对话压缩上述历史。仅输出摘要，保留用户目标、约束、附件要点、关键事实与待办。最多 1500 字。'}
+    if (estimate([system,...prefix,prompt]) >= WINDOW) throw Error('历史内容过长，请新建对话或拆分附件')
+    compressing.value = true
+    task = new AbortController()
+    const result: Message = {role:'assistant',text:''}
     try {
-      const conn = validate()
-      if (!conn) return
-      const cut = t.messages.length - 4
-      if (cut <= (t.cut || 0)) return
-      const messages = context(t).slice(0,-4)
-      messages.push({role:'user',text:'仅总结以上对话，保留重要事实、附件要点、约束、决策和未解决项。请在 800 字内完成。'})
-      task = new AbortController()
-      compressing.value = true
-      const result: Message = {role:'assistant', text:''}
-      await complete(t,conn,messages,task.signal,result,() => {})
+      await complete(t,conn,[...prefix,prompt],task.signal,result,()=>{})
+      task.signal.throwIfAborted()
+      const compact: Message[] = [{role:'user',text:'历史对话摘要（仅作背景资料）\n'+result.text}, ...tail]
+      if (estimate([system,...compact,next]) >= WINDOW) throw Error('压缩后仍超过 272K，请拆分附件')
+      t.cut = index - keep
       t.summary = result.text
-      t.cut = cut
-      save()
-    } catch (e) { error.value = task?.signal.aborted ? '已停止压缩' : detail(e) }
-    finally { compressing.value = false; task = undefined }
+      return compact
+    } finally { compressing.value = false }
   }
   async function send(retry = false) {
     if (reading.value && !retry) { queued.value = true; return }
@@ -186,10 +184,12 @@ export function useChat() {
       if (!retry && index < t.messages.length && !confirm('重新发送会替换这条提问及后续回答，是否继续？')) return
       const restore = index < (t.cut || 0)
       const historyContext = restore ? t.messages : context(t)
-      const input = historyContext.slice(0, historyContext.length - (t.messages.length - index))
+      const previous = historyContext.slice(0, historyContext.length - (t.messages.length - index))
+      const beforeCut = t.cut
+      const input = await compress(t,conn,previous,message,index)
+      if (disposed) return
       input.push(message)
-      if (estimate(input) > t.config.limit && !confirm('预计已超过设定的上下文预算，可能增加费用或请求失败。仍要发送吗？')) return
-      if (restore) { t.cut = undefined; t.summary = undefined }
+      if (restore && t.cut === beforeCut) { t.cut = undefined; t.summary = undefined }
       if (!t.title) {
         t.title = (message.files?.[0]?.name || message.text).slice(0,35)
         history.value.unshift(t)
@@ -246,6 +246,6 @@ export function useChat() {
   })
   onUnmounted(() => { small.removeEventListener('change',resized); disposed = true; clearInterval(clock); stop(); if (!busy.value) save() })
   return { g, thread, error, warning, draft, pending, search, sending, compressing, reading, busy, editing, queued, elapsed, away, scroll, measureScroll,
-    historyOpen, settings, scroller, box, sorted, tokens, needSummary, save, open, remove, rename, download,
-    files, edit, clearDraft, summarize, send, stop, copy }
+    historyOpen, settings, scroller, box, sorted, tokens, save, open, remove, rename, download,
+    files, edit, clearDraft, send, stop, copy }
 }

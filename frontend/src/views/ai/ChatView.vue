@@ -10,8 +10,8 @@ import { useChat } from './useChat'
 import type { Attachment } from './chat'
 
 const { g, thread, error, warning, draft, pending, search, sending, compressing, reading, busy, editing, queued, elapsed, away, scroll, measureScroll,
-  historyOpen, settings, scroller, box, sorted, tokens, needSummary, save, open, remove, rename, download,
-  files, edit, clearDraft, summarize, send, stop, copy } = useChat()
+  historyOpen, settings, scroller, box, sorted, tokens, save, open, remove, rename, download,
+  files, edit, clearDraft, send, stop, copy } = useChat()
 const connections = ref(false)
 const empty = computed(() => !thread.value.messages.length)
 const connectionTitle = computed(() => {
@@ -21,8 +21,7 @@ const connectionTitle = computed(() => {
 const waiting = computed(() => {
   const t = thread.value
   const image = t.messages.some(m => m.files?.some(f => f.image))
-  const buffered = t.config.output==='json' || (t.config.output!=='stream' && image)
-  return (buffered ? (image?'正在分析图片，完成后显示回复':'正在等待完整回复') : '正在生成') + ' · ' + elapsed.value + ' 秒'
+  return (image?'正在分析图片':'正在生成') + ' · ' + elapsed.value + ' 秒'
 })
 watch(() => thread.value.id, () => { connections.value = g.custom && !g.secret })
 watch(sending, value => { if (value) connections.value = false })
@@ -85,13 +84,10 @@ function enter(e: KeyboardEvent) {
           <p v-if="!connections && g.status && !g.models.length" class="text-xs text-amber-600">{{ g.status }}</p>
           <fieldset v-if="settings" :disabled="busy" class="grid max-h-[30dvh] grid-cols-2 gap-3 overflow-y-auto px-1 pb-2 text-xs md:grid-cols-3">
             <label>协议<select v-model="thread.config.protocol" class="input"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></label>
-            <label>上下文<select v-model="thread.config.mode" class="input"><option value="smart">智能提醒</option><option value="full">完整历史</option><option value="economy">省钱模式</option></select></label>
-            <label>上下文预算（tokens）<input v-model.number="thread.config.limit" class="input" type="number" min="1000"></label>
-            <label>输出方式<select v-model="thread.config.output" class="input"><option value="auto">自动（图文整段返回）</option><option value="stream">流式输出</option><option value="json">整段返回</option></select></label>
             <label>温度<input v-model.number="thread.config.temperature" class="input" type="number" min="0" max="2" step=".1" placeholder="模型默认"></label>
             <label class="flex items-center gap-1"><input v-model="thread.config.cache" type="checkbox">发送提示词缓存标识</label>
             <textarea v-model="thread.config.system" class="input col-span-full" placeholder="系统提示词（可选）" rows="2"/>
-            <p class="col-span-full text-gray-500">缓存、推理和温度取决于模型支持。若中转站拒绝 prompt_cache_key，请关闭缓存标识。智能模式在预算 80% 时提醒压缩，省钱模式在四轮后提醒。</p>
+            <p class="col-span-full text-gray-500">缓存、推理和温度取决于模型支持。若中转站拒绝 prompt_cache_key，请关闭缓存标识。接近 272K 时自动生成历史摘要，会消耗模型额度。</p>
           </fieldset>
         </header>
         <div ref="scroller" class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4" @scroll="measureScroll">
@@ -127,7 +123,7 @@ function enter(e: KeyboardEvent) {
         <footer class="relative mx-auto w-full max-w-[812px] shrink-0 space-y-2 p-3 md:px-6" :class="{'home-compose':empty}">
           <button v-if="!empty && away" title="回到最新消息" class="btn btn-secondary absolute -top-10 left-1/2 -translate-x-1/2 !rounded-full !p-2" @click="scroll(true)"><Icon name="arrowDown" size="sm"/></button>
           <p v-if="warning || error"  role="alert" class="text-xs text-amber-600 [overflow-wrap:anywhere]">{{ error || warning }}</p>
-          <p v-if="needSummary" class="text-xs">可保留最近两轮并生成历史摘要。<button class="text-primary-600 underline" :disabled="busy" @click="summarize">压缩历史（额外计费）</button></p>
+          <p v-if="compressing" role="status" class="text-xs text-gray-500">正在压缩历史，完成后自动发送…</p>
           <div class="rounded-[24px] border border-gray-200 bg-white p-2.5 shadow-[0_2px_10px_#0f172a0b] focus-within:border-gray-400 dark:border-dark-600 dark:bg-dark-800" @dragover.prevent @drop.prevent="files($event.dataTransfer?.files)">
             <div v-if="editing!==undefined" class="mb-2 text-xs">编辑提问 <button class="underline" @click="clearDraft">取消</button></div>
             <div v-if="pending.length" class="mb-2 flex max-h-24 flex-wrap gap-2 overflow-auto">
@@ -143,7 +139,7 @@ function enter(e: KeyboardEvent) {
               <button class="tool !h-9 !w-9 justify-center !rounded-full" :disabled="busy" aria-label="添加附件" title="图片、PDF、DOCX、表格、文本和代码，每个不超过 10 MB" @click="picker?.click()"><Icon :name="reading?'refresh':'plus'" :class="{'animate-spin':reading}"/></button>
               <ModelPicker :g="g" v-model:effort="thread.config.effort" :busy="busy"/>
               <div class="ml-auto"></div>
-              <span v-if="!empty || draft || pending.length" class="hidden shrink-0 text-[11px] tabular-nums text-gray-400 sm:inline">{{ thread.cut && thread.config.mode!=='full' ? '已压缩 · ' : '' }}约 {{ tokens.toLocaleString() }} tokens</span>
+              <span v-if="!empty || draft || pending.length" class="hidden shrink-0 text-[11px] tabular-nums text-gray-400 sm:inline">{{ thread.cut ? '已压缩 · ' : '' }}{{ (tokens/1000).toFixed(1) }}K / 272K</span>
               <button v-if="sending||compressing||queued" class="send" aria-label="停止生成" @click="stop"><span class="h-3 w-3 rounded-sm bg-current"></span></button>
               <button v-else class="send" aria-label="发送" :disabled="!reading && !draft.trim()&&!pending.length" @click="send()"><Icon name="arrowUp"/></button>
             </div>
