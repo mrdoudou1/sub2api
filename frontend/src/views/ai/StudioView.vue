@@ -228,8 +228,8 @@ onUnmounted(()=>{window.removeEventListener('beforeunload',warnLeave);task?.abor
 
 <template>
   <AppLayout>
-    <div class="space-y-3 text-sm text-gray-800 dark:text-gray-100 lg:-m-5 lg:grid lg:h-[calc(100dvh-5.5rem)] lg:grid-cols-[minmax(0,1fr)_clamp(360px,23vw,440px)] lg:grid-rows-[minmax(0,1fr)] lg:gap-3 lg:space-y-0">
-        <div class="card flex min-h-0 min-w-0 flex-col overflow-hidden lg:col-start-2 lg:row-start-1">
+    <div class="space-y-3 text-sm text-gray-800 dark:text-gray-100 lg:-m-5 lg:grid lg:h-[calc(100dvh-5.5rem)] lg:grid-cols-[clamp(360px,23vw,440px)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:gap-3 lg:space-y-0">
+        <div class="card flex min-h-0 min-w-0 flex-col overflow-hidden">
           <div ref="editor" class="min-h-0 space-y-4 overflow-y-auto p-4">
           <ConnectionBar :g="g" :busy="locked" media/>
           <fieldset :disabled="locked" class="min-w-0 space-y-4">
@@ -270,7 +270,7 @@ onUnmounted(()=>{window.removeEventListener('beforeunload',warnLeave);task?.abor
             <p class="text-xs leading-5 text-gray-500 dark:text-gray-400">按所选渠道计费。作品和配置保存在本站，管理员可查看作品。</p>
           </div>
         </div>
-        <StudioGallery ref="gallery" class="lg:col-start-1 lg:row-start-1" :locked="locked" @restore="restore" @reference="reference">
+        <StudioGallery ref="gallery" :locked="locked" @restore="restore" @reference="reference">
         <section v-show="busy || needsSave || id" ref="outputPanel" class="mb-3 flex min-w-0 flex-col items-center justify-center gap-3 rounded-xl bg-gray-50 p-3 dark:bg-dark-900">
           <button v-if="needsSave && !saving" class="btn btn-primary" @click="archive">重新保存（不重新生成）</button>
           <div v-if="images.length" class="w-full space-y-3 overflow-auto">
