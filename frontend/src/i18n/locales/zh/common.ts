@@ -164,6 +164,7 @@ export default {
   // Navigation
   nav: {
     aiChat: 'AI 对话',
+    studioHistory: '生成作品管理',
     aiStudio: '图片与视频生成',
     dashboard: '仪表盘',
     announcements: '公告',

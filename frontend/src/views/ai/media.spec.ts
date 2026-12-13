@@ -2,13 +2,22 @@
 import { describe, it, expect, vi } from 'vitest'
 vi.mock('@/api/keys', () => ({}))
 vi.mock('@/stores/auth', () => ({}))
-import { defaults, mediaRequest } from './mediaOptions'
+import { defaults, mediaRequest, sizeLabel } from './mediaOptions'
 import { generate, generateImages, jobInfo, mediaURL } from './media'
 const o={...defaults('gpt'),prompt:'test',size:'1536x1024',aspect:'16:9'}
 const conn={base:'https://host/v1',site:false,key:'secret',scope:'a'}
 const video={...defaults('video'),prompt:'test'}
 const ref='https://host/img.png'
 describe('media', () => {
+  it('labels image tiers and orientation without changing API dimensions',()=>{
+    expect(sizeLabel('auto')).toBe('自动')
+    expect(sizeLabel('1024x1024')).toBe('1K · 1:1 · 1024 × 1024')
+    expect(sizeLabel('1440x2560')).toBe('2K · 9:16 · 1440 × 2560')
+    expect(sizeLabel('3840x2160')).toBe('4K · 16:9 · 3840 × 2160')
+    expect(sizeLabel('720P 16:9')).toBe('720P 16:9')
+    expect(defaults('video').protocol).toBe('xai')
+    expect(defaults('grok').protocol).toBe('xai')
+  })
   it('submits the selected format without POST retries', () => {
     expect(mediaRequest(o)).toMatchObject({path:'/images/generations',body:{size:'1536x1024'}})
     expect(mediaRequest({...o,kind:'grok'}).body).toMatchObject({aspect_ratio:'16:9'})

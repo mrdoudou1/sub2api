@@ -25,6 +25,13 @@ func RegisterUserRoutes(
 	// 用户管理面变更类操作入审计（含 TOTP 启用/禁用、step-up 验证、密码修改等安全事件）
 	authenticated.Use(gin.HandlerFunc(auditLog))
 	{
+		studio := authenticated.Group("/studio")
+		studio.GET("", h.Studio.List)
+		studio.POST("", h.Studio.Save)
+		studio.GET("/:id/settings", h.Studio.Settings)
+		studio.GET("/:id/files/:file", h.Studio.File)
+		studio.DELETE("/:id", h.Studio.Delete)
+
 		// 用户接口
 		user := authenticated.Group("/user")
 		{

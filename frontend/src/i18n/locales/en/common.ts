@@ -164,6 +164,7 @@ export default {
   // Navigation
   nav: {
     aiChat: 'AI Chat',
+    studioHistory: 'Generated Media',
     aiStudio: 'Image & Video',
     dashboard: 'Dashboard',
     announcements: 'Announcements',

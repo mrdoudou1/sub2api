@@ -2,7 +2,7 @@
 import { computed, watch } from 'vue'
 import StudioImages from './StudioImages.vue'
 import { advancedVideo, extra, hasAdvancedQuality, hasRefs, isClassic, isGPT2, isV15,
-  largeSizes, ratios, sizes, wide, type MediaOptions } from './mediaOptions'
+  largeSizes, sizeLabel, ratios, sizes, wide, type MediaOptions } from './mediaOptions'
 
 const o=defineModel<MediaOptions>({required:true})
 const props=defineProps<{custom:boolean}>()
@@ -62,12 +62,12 @@ function addFrame() {
 <template>
   <section class="controls space-y-4">
     <template v-if="!video">
-      <div class="pair">
+      <div class="pair" :class="{'!grid-cols-[minmax(0,1fr)_6.25rem]':gpt || o.protocol==='compat'}">
         <label v-if="gpt || o.protocol==='compat'">图片尺寸
           <select v-model="o.size" class="input">
-            <option v-for="s in sizes" :key="s" :value="s">{{ s==='auto'?'自动':s.replace('x',' × ') }}</option>
+            <option v-for="s in sizes" :key="s" :value="s">{{ sizeLabel(s) }}</option>
             <template v-if="gpt && (isGPT2(o) || custom)">
-              <option v-for="s in largeSizes" :key="s" :value="s">{{ s.replace('x',' × ') }}</option>
+              <option v-for="s in largeSizes" :key="s" :value="s">{{ sizeLabel(s) }}</option>
               <option v-if="gpt" value="custom">自定义尺寸</option>
             </template>
           </select>
@@ -85,7 +85,7 @@ function addFrame() {
         </label>
         <label v-if="gpt">输出格式<select v-model="o.format" class="input"><option v-for="fmt in formats" :key="fmt.id" :value="fmt.id">{{ fmt.name }}</option></select></label>
         <template v-else>
-          <label v-if="o.protocol!=='compat'">分辨率<select v-model="o.resolution" class="input"><option value="1k">1K</option><option value="2k">2K</option></select></label>
+          <label v-if="o.protocol!=='compat'">图片尺寸<select v-model="o.resolution" class="input"><option value="1k">1K</option><option value="2k">2K</option></select></label>
           <label>返回格式<select v-model="o.response" class="input" :disabled="o.delivery==='deferred'"><option value="">默认</option><option value="url">URL</option><option value="b64_json">Base64</option></select></label>
         </template>
       </div>

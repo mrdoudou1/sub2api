@@ -222,6 +222,12 @@ const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: true, requiresAdmin: false, title: 'AI Chat', titleKey: 'nav.aiChat' }
   },
   {
+    path: '/admin/studio',
+    name: 'AdminStudioHistory',
+    component: () => import('@/views/ai/AdminStudio.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: 'Generated Media', titleKey: 'nav.studioHistory' }
+  },
+  {
     path: '/studio',
     name: 'AIStudio',
     component: () => import('@/views/ai/StudioView.vue'),

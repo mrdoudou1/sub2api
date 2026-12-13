@@ -47,6 +47,15 @@ export const ratios = ['1:1','16:9','9:16','4:3','3:4','3:2','2:3']
 export const wide = ['21:9','5:2']
 export const extra = ['2:1','1:2','19.5:9','9:19.5','20:9','9:20']
 export const sizes = ['1024x1024','1536x1024','1024x1536','auto']
+export function sizeLabel(size:string) {
+  if(size==='auto')return '自动'
+  if(!/^[0-9]+x[0-9]+$/.test(size))return size
+  const [w,h]=size.split('x').map(Number)
+  const gcd=(a:number,b:number):number=>b?gcd(b,a%b):a
+  const g=gcd(w,h)
+  const tier=Math.max(w,h)>=3840?'4K':Math.max(w,h)>=2048?'2K':'1K'
+  return [tier,w/g+':'+h/g,w+' × '+h].join(' · ')
+}
 export const largeSizes = ['1536x864','864x1536','2048x2048','2560x1440','1440x2560','3840x2160','2160x3840']
 export const isV15 = (o: MediaOptions) => /video-1\.5/i.test(o.model)
 export const advancedVideo = (o: MediaOptions) => isV15(o) && !/lite/i.test(o.model)

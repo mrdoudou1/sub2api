@@ -100,7 +100,7 @@ export function jobInfo(p: Record<string,any>) {
 }
 
 export async function generate(o: MediaOptions, conn: Connection, signal: AbortSignal,
-  progress: (id: string, text: string) => void, resumeId = ''): Promise<string> {
+  progress: (id: string, text: string) => void, resumeId = '', capture?:(video:Blob)=>void): Promise<string> {
   const req = mediaRequest(o)
   checkSize(req.body)
   const end=polling(o)
@@ -121,7 +121,9 @@ export async function generate(o: MediaOptions, conn: Connection, signal: AbortS
       progress(id,'正在读取视频')
       const video = await (await request(conn,path+'/content',signal)).blob()
       if (!video.size || !/^(video\/|application\/octet-stream)/i.test(video.type)) throw Error('视频内容无效')
-      return URL.createObjectURL(new Blob([video],{type:video.type.startsWith('video/') ? video.type : 'video/mp4'}))
+      const blob=new Blob([video],{type:video.type.startsWith('video/') ? video.type : 'video/mp4'})
+      capture?.(blob)
+      return URL.createObjectURL(blob)
     }
     if (!id) throw Error('未返回视频地址或任务编号，请核对接口格式')
     progress(id,'正在生成视频 · 第 ' + (i+1) + ' 次查询')
