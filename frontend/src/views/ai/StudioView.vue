@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeRouteLeave } from 'vue-router'
 import { nextTick, computed, onUnmounted, ref, watch } from 'vue'
+import Select from '@/components/common/Select.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ConnectionBar from './ConnectionBar.vue'
@@ -39,6 +40,7 @@ const models = computed(()=>{
   const pattern={gpt:/gpt-image/i,grok:/grok.*image/i,video:/grok.*video/i}[o.value.kind]
   return g.models.filter(m=>pattern.test(m))
 })
+const modelOptions=computed(()=>models.value.map(value=>({value,label:value})))
 const busy=ref(false)
 const readers=ref(0)
 const locked=computed(()=>busy.value || saving.value || restoring.value || readers.value>0)
@@ -243,14 +245,12 @@ onUnmounted(()=>{window.removeEventListener('beforeunload',warnLeave);task?.abor
                 <option v-if="video && g.custom" value="legacy">旧版 · /chat/completions</option>
               </select>
             </label>
-            <div class="block">模型
-              <span class="relative mt-1.5 block">
-                <input v-model.trim="o.model" aria-label="模型" class="input !pr-10" placeholder="选择或输入模型 ID" @focus="($event.target as HTMLInputElement).select()">
-                <span v-if="models.length" class="absolute inset-y-0 right-1 flex w-9 items-center justify-center">
-                  <Icon name="chevronDown" size="sm"/>
-                  <select v-model="o.model" aria-label="可用模型" class="absolute inset-0 w-full cursor-pointer opacity-0"><option v-for="m in models" :key="m" :value="m">{{ m }}</option></select>
-                </span>
-              </span>
+            <div>
+              <label for="studio-model" class="mb-1.5 block">模型</label>
+              <Select id="studio-model" v-model="o.model" aria-label="模型" :options="modelOptions"
+                :disabled="locked" searchable creatable :loading="g.loading"
+                placeholder="选择或输入模型 ID" search-placeholder="搜索或输入模型 ID"
+                creatable-prefix="使用" empty-text="暂无可用模型，请手动输入模型 ID"/>
             </div>
             <label class="block">提示词
               <textarea v-model="o.prompt" class="input mt-1.5" rows="4" :placeholder="video?'描述主体、动作、镜头运动和声音…':'描述画面、构图、光线和风格…'"/>
