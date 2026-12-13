@@ -28,6 +28,7 @@ func RegisterUserRoutes(
 		studio := authenticated.Group("/studio")
 		studio.GET("", h.Studio.List)
 		studio.POST("", h.Studio.Save)
+		studio.POST("/images", h.Studio.SubmitImages)
 		studio.GET("/:id/settings", h.Studio.Settings)
 		studio.GET("/:id/files/:file", h.Studio.File)
 		studio.DELETE("/:id", h.Studio.Delete)

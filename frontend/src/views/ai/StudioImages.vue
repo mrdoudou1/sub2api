@@ -11,6 +11,12 @@ const url=ref('')
 const showURL=ref(false)
 const input=ref<HTMLInputElement>()
 const loading=ref(false)
+const viewer=ref<HTMLDialogElement>()
+const current=ref(0)
+function preview(i:number){
+  current.value=(i+items.value.length)%items.value.length
+  if(!viewer.value?.open)viewer.value?.showModal()
+}
 
 async function add(files:File[]) {
   if (!files.length || loading.value) return
@@ -57,7 +63,9 @@ function attach() {
     </div>
     <div class="flex flex-wrap gap-2" @dragover.prevent @drop.prevent="add(Array.from($event.dataTransfer?.files||[]))">
       <div v-for="(item,i) in items" :key="i" class="relative">
-        <img :src="item" referrerpolicy="no-referrer" class="h-16 w-16 rounded-lg border object-cover dark:border-dark-600" :alt="title+(i+1)">
+        <button type="button" class="block cursor-zoom-in rounded-lg" :aria-label="'放大预览'+title+(i+1)" @click="preview(i)">
+          <img :src="item" referrerpolicy="no-referrer" class="h-16 w-16 rounded-lg border object-cover dark:border-dark-600" :alt="title+(i+1)">
+        </button>
         <button type="button" class="absolute right-0 top-0 rounded-full bg-black/70 p-1 text-white" :aria-label="'移除'+title+(i+1)" @click="items=items.filter((_,idx)=>idx!==i)"><Icon name="x" size="xs"/></button>
       </div>
       <input ref="input" hidden type="file" :multiple="max>1" :aria-label="title" :accept="png?'image/png':'image/png,image/jpeg,image/webp'" @change="pick">
@@ -70,5 +78,19 @@ function attach() {
       <button type="button" class="btn btn-secondary shrink-0" @click="attach">添加</button>
     </div>
     <p v-if="error" role="alert" class="text-xs text-red-500">{{ error }}</p>
+    <Teleport to="body">
+      <dialog ref="viewer" :aria-label="title+'预览'" class="m-auto max-h-[96dvh] max-w-[96vw] rounded-2xl bg-gray-950 p-3 text-white backdrop:bg-black/75"
+        @click.self="viewer?.close()" @keydown.left.prevent="preview(current-1)" @keydown.right.prevent="preview(current+1)">
+        <header class="mb-2 flex items-center gap-3 text-sm">
+          <span class="mr-auto">{{ title }} · {{ current+1 }} / {{ items.length }}</span>
+          <template v-if="items.length>1">
+            <button type="button" aria-label="上一张参考图" class="p-2" @click="preview(current-1)"><Icon name="chevronLeft"/></button>
+            <button type="button" aria-label="下一张参考图" class="p-2" @click="preview(current+1)"><Icon name="chevronRight"/></button>
+          </template>
+          <button type="button" aria-label="关闭参考图预览" class="p-2" @click="viewer?.close()"><Icon name="x"/></button>
+        </header>
+        <img v-if="items[current]" :src="items[current]" :alt="title+(current+1)" referrerpolicy="no-referrer" class="mx-auto max-h-[82dvh] w-[min(90vw,1100px)] cursor-zoom-out object-contain" @click="viewer?.close()">
+      </dialog>
+    </Teleport>
   </div>
 </template>

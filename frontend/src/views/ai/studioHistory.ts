@@ -10,6 +10,7 @@ export interface Work {
   user_id: number
   email?: string
   summary: {
+    state?:'running'|'done'|'failed'; message?:string; count?:number; preview?:number
     model: string; prompt: string; files: string[]; poster: boolean
     size: string; duration: number; quality: string; elapsed: number
   }
@@ -30,7 +31,7 @@ export function workPath(admin:boolean) { return admin?'/admin/studio':'/studio'
 export async function readSettings(id:string) {
   return (await apiClient.get<Snapshot>('/studio/'+id+'/settings',{timeout:90000})).data
 }
-export async function workFile(admin:boolean,id:string,index:number|'poster',signal?:AbortSignal) {
+export async function workFile(admin:boolean,id:string,index:number|'poster'|'preview',signal?:AbortSignal) {
   return (await apiClient.get<Blob>(workPath(admin)+'/'+id+'/files/'+index,{responseType:'blob',timeout:120000,signal})).data
 }
 export async function previewURL(blob: Blob) {

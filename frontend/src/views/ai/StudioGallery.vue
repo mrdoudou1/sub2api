@@ -48,6 +48,9 @@ async function showRevised(){
   }catch(e){previewError.value=errorText(e)}
 }
 const blocked=computed(()=>props.locked || pending.value)
+let poll:ReturnType<typeof setTimeout>|undefined
+const running=(row:Work)=>row.summary.state==='running'
+const hasResult=(row:Work)=>!running(row) && row.summary.files.length>0
 let listTask:AbortController|undefined
 let viewTask:AbortController|undefined
 function resetCovers(){
@@ -55,18 +58,19 @@ function resetCovers(){
   covers.value={}
 }
 async function cover(row:Work,signal:AbortSignal) {
-  if(!row.summary.poster && row.kind==='video') return
+  if(!hasResult(row) && !row.summary.preview || !row.summary.poster && row.kind==='video')return
   try {
-    const blob=await workFile(!!props.admin,row.id,row.summary.poster?'poster':0,signal)
+    const blob=await workFile(!!props.admin,row.id,running(row)?'preview':row.summary.poster?'poster':0,signal)
     const url=await previewURL(blob)
     if(signal.aborted) URL.revokeObjectURL(url)
     else covers.value[row.id]=url
   } catch { /* Original remains available in the viewer. */ }
 }
-async function refresh(next=1) {
+async function refresh(next=1,quiet=false) {
+  clearTimeout(poll)
   listTask?.abort()
   const task=listTask=new AbortController()
-  loading.value=true
+  loading.value=!quiet
   error.value=''
   try {
     const {data}=await apiClient.get<{items:Work[];pages:number;total:number}>(base,{
@@ -74,15 +78,27 @@ async function refresh(next=1) {
     })
     if(task.signal.aborted)return
     if(next>1 && !data.items.length) return void refresh(Math.max(1,data.pages))
-    resetCovers()
+    for(const [id,url] of Object.entries(covers.value)){
+      const previous=rows.value.find(r=>r.id===id)
+      const updated=data.items.find(r=>r.id===id)
+      if(!quiet || !updated || previous?.summary.state!==updated.summary.state || previous?.summary.preview!==updated.summary.preview){
+        URL.revokeObjectURL(url)
+        delete covers.value[id]
+      }
+    }
     rows.value=data.items
     page.value=next
     pages.value=data.pages
     total.value=data.total
-    gallery.value?.scrollTo({top:0})
-    for(const row of rows.value) void cover(row,task.signal)
+    if(!quiet)gallery.value?.scrollTo({top:0})
+    for(const row of rows.value)if(!covers.value[row.id])void cover(row,task.signal)
   } catch(e) {if(!task.signal.aborted) error.value=errorText(e)}
-  finally {if(!task.signal.aborted)loading.value=false}
+  finally {
+    if(!task.signal.aborted){
+      loading.value=false
+      if(rows.value.some(running))poll=setTimeout(()=>refresh(page.value,true),error.value?10000:3500)
+    }
+  }
 }
 function newest(){kind.value='';void refresh()}
 defineExpose({newest})
@@ -126,7 +142,7 @@ function info(row:Work){
   return [sizeLabel(s.size),row.kind==='video'?(s.duration?s.duration+' 秒':''):(quality[s.quality] || s.quality),s.elapsed?'耗时 '+s.elapsed+'s':''].filter(Boolean)
 }
 onMounted(()=>refresh())
-onUnmounted(()=>{listTask?.abort();resetCovers();close()})
+onUnmounted(()=>{clearTimeout(poll);listTask?.abort();resetCovers();close()})
 </script>
 <template>
   <section class="card flex min-h-0 min-w-0 flex-col overflow-hidden">
@@ -151,7 +167,15 @@ onUnmounted(()=>{listTask?.abort();resetCovers();close()})
       <p v-if="error" class="mb-3 text-amber-600" role="alert">{{ error }}</p>
       <div v-if="rows.length" class="tiles">
         <article v-for="row in rows" :key="row.id" class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-900">
-          <button class="group relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden bg-gray-100 dark:bg-black/30" :aria-label="'查看 '+row.summary.model" @click="view(row)">
+          <div v-if="!hasResult(row)" class="relative flex aspect-[4/3] flex-col items-center justify-center gap-2 overflow-hidden bg-gray-100 p-3 text-center text-xs dark:bg-dark-800">
+            <img v-if="covers[row.id]" :src="covers[row.id]" alt="生成中预览" class="absolute inset-0 h-full w-full object-cover">
+            <span v-if="running(row)" role="status" class="relative inline-flex items-center gap-2 rounded-full bg-gray-950/75 px-3 py-2 text-white"><Icon name="refresh" size="sm" class="animate-spin"/>正在生成 {{ row.summary.count }} 张</span>
+            <template v-else>
+              <strong class="text-sm text-amber-700 dark:text-amber-400">生成失败</strong>
+              <p class="leading-5">{{ row.summary.message || '请核对模型和参数' }}</p>
+            </template>
+          </div>
+          <button v-else class="group relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden bg-gray-100 dark:bg-black/30" :aria-label="'查看 '+row.summary.model" @click="view(row)">
             <img v-if="covers[row.id]" :src="covers[row.id]" alt="" class="absolute inset-0 h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]">
             <span v-else-if="row.kind!=='video'" class="text-xs text-gray-500">查看原图</span>
             <span v-if="row.kind==='video'" class="relative rounded-full bg-black/60 p-3 text-white"><Icon name="play"/></span>
@@ -159,20 +183,21 @@ onUnmounted(()=>{listTask?.abort();resetCovers();close()})
           </button>
           <div class="flex flex-1 flex-col gap-1.5 p-3">
             <p v-if="admin" class="truncate text-xs font-medium text-primary-600 dark:text-primary-400" :title="row.email">#{{ row.user_id }} · {{ row.email }}</p>
-            <button class="line-clamp-2 min-h-10 break-words text-left text-[13px] leading-5" :title="row.summary.prompt" @click="view(row)">{{ row.summary.prompt || '使用参考素材生成' }}</button>
+            <button :disabled="!hasResult(row)" class="line-clamp-2 min-h-10 break-words text-left text-[13px] leading-5" :title="row.summary.prompt" @click="view(row)">{{ row.summary.prompt || '使用参考素材生成' }}</button>
             <div class="flex flex-wrap items-center justify-between gap-1 text-xs text-gray-500 dark:text-gray-400">
               <span class="truncate font-medium text-gray-700 dark:text-gray-200" :title="row.summary.model">{{ row.summary.model }}</span>
               <time :datetime="row.created_at">{{ date(row.created_at) }}</time>
             </div>
+            <p v-if="hasResult(row) && row.summary.message" class="text-xs text-amber-600">{{ row.summary.message }}</p>
             <p class="flex flex-wrap gap-1 text-[11px] text-gray-500 dark:text-gray-300"><span v-for="part in info(row)" :key="part" class="rounded bg-gray-100 px-1 py-0.5 dark:bg-dark-700">{{ part }}</span></p>
           </div>
           <footer class="flex items-center justify-between border-t border-gray-100 px-2 py-1.5 text-xs dark:border-dark-700">
             <template v-if="!admin">
               <button :disabled="blocked" @click="emit('restore',row,false)">载入</button>
-              <button :disabled="blocked" @click="emit('restore',row,true)"><Icon name="refresh" size="xs"/>重试</button>
+              <button v-if="!running(row)" :disabled="blocked" @click="emit('restore',row,true)"><Icon name="refresh" size="xs"/>重试</button>
             </template>
-            <button :disabled="pending" @click="action(row,'download')"><Icon name="download" size="xs"/>{{ row.summary.files.length>1?'整组下载':'下载' }}</button>
-            <button v-if="!admin" :disabled="blocked" class="hover:!text-red-500" aria-label="删除整组" @click="action(row,'delete')"><Icon name="trash" size="sm"/></button>
+            <button v-if="hasResult(row)" :disabled="pending" @click="action(row,'download')"><Icon name="download" size="xs"/>{{ row.summary.files.length>1?'整组下载':'下载' }}</button>
+            <button v-if="!admin && !running(row)" :disabled="blocked" class="hover:!text-red-500" aria-label="删除整组" @click="action(row,'delete')"><Icon name="trash" size="sm"/></button>
           </footer>
         </article>
       </div>

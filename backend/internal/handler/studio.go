@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -30,9 +31,13 @@ import (
 )
 
 type StudioHandler struct {
-	db    *sql.DB
-	root  string
-	slots chan struct{}
+	lastExpiryCheck atomic.Int64
+	db              *sql.DB
+	root            string
+	slots           chan struct{}
+	jobs            chan struct{}
+	gateway         http.Handler
+	keys            studioKeys
 }
 
 func NewStudioHandler(db *sql.DB) *StudioHandler {
@@ -40,10 +45,14 @@ func NewStudioHandler(db *sql.DB) *StudioHandler {
 	if root == "" {
 		root = "data"
 	}
-	return &StudioHandler{db, filepath.Join(root, "studio"), make(chan struct{}, 2)}
+	return &StudioHandler{db: db, root: filepath.Join(root, "studio"), slots: make(chan struct{}, 2), jobs: make(chan struct{}, 3)}
 }
 
 type studioSummary struct {
+	State    string   `json:"state,omitempty"`
+	Message  string   `json:"message,omitempty"`
+	Count    int      `json:"count,omitempty"`
+	Preview  int      `json:"preview,omitempty"`
 	Model    string   `json:"model"`
 	Prompt   string   `json:"prompt"`
 	Size     string   `json:"size"`
@@ -88,6 +97,8 @@ func (h *StudioHandler) list(c *gin.Context, admin bool) {
 	if !ok {
 		return
 	}
+	// Reconcile jobs interrupted by a process restart without ever re-submitting them.
+	h.expireImages()
 	page, _ := strconv.Atoi(c.Query("page"))
 	if page < 1 || page > 1000000 {
 		page = 1
@@ -175,6 +186,11 @@ func (h *StudioHandler) file(c *gin.Context, admin bool) {
 		return
 	}
 	name := c.Param("file")
+	if name == "preview" && info.State == "running" && info.Preview > 0 {
+		c.Header("Content-Type", "image/jpeg")
+		c.File(filepath.Join(dir, "preview.jpg"))
+		return
+	}
 	if name == "poster" && info.Poster {
 		name = "poster.jpg"
 	} else {
@@ -201,7 +217,7 @@ func (h *StudioHandler) Delete(c *gin.Context) {
 		return
 	}
 	var deleted string
-	err = h.db.QueryRowContext(c.Request.Context(), "DELETE FROM studio_generations WHERE id=$1 AND user_id=$2 RETURNING id", id.String(), uid).Scan(&deleted)
+	err = h.db.QueryRowContext(c.Request.Context(), "DELETE FROM studio_generations WHERE id=$1 AND user_id=$2 AND (summary->>'state') IS DISTINCT FROM 'running' RETURNING id", id.String(), uid).Scan(&deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		response.NotFound(c, "未找到作品")
 		return
@@ -236,7 +252,7 @@ func (h *StudioHandler) Save(c *gin.Context) {
 		return
 	}
 	stat, err := disk.Usage(h.root)
-	if err != nil || stat.Free < (2<<30)+studioMaxBytes*uint64(cap(h.slots)) {
+	if err != nil || stat.Free < (2<<30)+studioMaxBytes*uint64(cap(h.slots)+cap(h.jobs)) {
 		response.Error(c, 507, "服务器空间不足，请先下载作品，再清理空间")
 		return
 	}
@@ -391,12 +407,14 @@ func writeStudioFile(dir, base string, src io.Reader, limit int64, video bool) (
 	n, err := io.Copy(f, io.LimitReader(r, limit+1))
 	closeErr := f.Close()
 	if err != nil || closeErr != nil || n > limit {
+		_ = os.Remove(f.Name())
 		return "", 0, errors.New("write failed")
 	}
 	return ext, n, nil
 }
-func studioPoster(dir, ext string) bool {
-	f, err := os.Open(filepath.Join(dir, "0."+ext))
+func studioPoster(dir, ext string) bool { return studioThumb(dir, "0."+ext, "poster.jpg") }
+func studioThumb(dir, source, target string) bool {
+	f, err := os.Open(filepath.Join(dir, source))
 	if err != nil {
 		return false
 	}
@@ -415,7 +433,7 @@ func studioPoster(dir, ext string) bool {
 	scale := min(1.0, 640.0/float64(max(cfg.Width, cfg.Height)))
 	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(cfg.Width)*scale)), max(1, int(float64(cfg.Height)*scale))))
 	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Src, nil)
-	out, err := os.OpenFile(filepath.Join(dir, "poster.jpg"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	out, err := os.OpenFile(filepath.Join(dir, target), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return false
 	}

@@ -90,6 +90,9 @@ func SetupRouter(
 	}
 
 	// 注册路由
+	if handlers != nil && handlers.Studio != nil {
+		handlers.Studio.BindImageGateway(r, apiKeyService)
+	}
 	registerRoutes(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient)
 
 	return r

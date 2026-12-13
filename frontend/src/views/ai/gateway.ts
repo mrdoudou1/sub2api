@@ -20,6 +20,12 @@ export function relayBase(raw: string) {
   return url.origin + (path || '/v1')
 }
 
+export function mediaErrorMessage(message:string) {
+  if(/nudity|sexuality|erotic content|sexual content/i.test(message))return '内容审核未通过。提示词或参考图可能涉及裸露、性相关或色情内容。如有误判，请检查素材或修改提示词后重试。'
+  if(/guardrail|content[_ ]policy|safety system|safety_violations|moderation_blocked|safety filter|safety policy|content filter|safety_block/i.test(message))return '内容审核未通过，请检查提示词和参考图后重试。'
+  return message
+}
+
 export function detail(e: unknown) {
   return e instanceof TypeError ? '连接失败，请检查网络、中转地址及跨域（CORS）设置' :
     e instanceof Error ? e.message : '请求失败'
@@ -36,7 +42,7 @@ export async function request(conn: Connection, path: string, signal: AbortSigna
   if (!response.ok) {
     const data = await response.json().catch(() => null)
     const msg = String(data?.error?.message || data?.message || response.statusText || '请求失败')
-    throw Error('HTTP ' + response.status + ' · ' + msg.split(conn.key).join('***').slice(0, 240))
+    throw Error('HTTP ' + response.status + ' · ' + mediaErrorMessage(msg.split(conn.key).join('***')).slice(0, 240))
   }
   return response
 }

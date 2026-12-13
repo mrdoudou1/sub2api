@@ -2,6 +2,7 @@
 import { describe, it, expect, vi } from 'vitest'
 vi.mock('@/api/keys', () => ({}))
 vi.mock('@/stores/auth', () => ({}))
+import { mediaErrorMessage } from './gateway'
 import { defaults, mediaRequest, sizeLabel } from './mediaOptions'
 import { generate, generateImages, jobInfo, mediaURL } from './media'
 const o={...defaults('gpt'),prompt:'test',size:'1536x1024',aspect:'16:9'}
@@ -9,6 +10,11 @@ const conn={base:'https://host/v1',site:false,key:'secret',scope:'a'}
 const video={...defaults('video'),prompt:'test'}
 const ref='https://host/img.png'
 describe('media', () => {
+  it('localizes moderation messages and preserves unrelated errors',()=>{
+    expect(mediaErrorMessage('We’re so sorry, but the prompt may violate our guardrails around nudity, sexuality, or erotic content.')).toContain('裸露')
+    expect(mediaErrorMessage('content_policy_violation')).toContain('内容审核未通过')
+    expect(mediaErrorMessage('HTTP 504')).toBe('HTTP 504')
+  })
   it('labels image tiers and orientation without changing API dimensions',()=>{
     expect(sizeLabel('auto')).toBe('自动')
     expect(sizeLabel('1024x1024')).toBe('1K · 1:1 · 1024 × 1024')
