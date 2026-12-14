@@ -224,7 +224,21 @@ func testBackgroundImages(t *testing.T, h *StudioHandler, r *gin.Engine, photo [
 		require.Equal(t, status, w.Code, w.Body.String())
 		return w.Body.String()
 	}
+	// Saturated upload slots must wait for capacity instead of rejecting the next request.
+	for i := 0; i < cap(h.slots); i++ {
+		h.slots <- struct{}{}
+	}
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		<-h.slots
+		close(released)
+	}()
 	submit(uuid.NewString(), 2, 403, false)
+	<-released
+	for len(h.slots) > 0 {
+		<-h.slots
+	}
 	req := uuid.NewString()
 	id := submit(req, 1, 202, false)
 	require.Equal(t, id, submit(req, 1, 202, false))
@@ -251,6 +265,26 @@ func testBackgroundImages(t *testing.T, h *StudioHandler, r *gin.Engine, photo [
 	_, msg := j.consume(context.Background(), strings.NewReader("data: {\"b64_json\":\""+b64+"\"}\n\ndata: [DONE]\n"), 200)
 	require.Empty(t, msg)
 	require.Len(t, j.info.Files, 1)
+	for _, stream := range []bool{false, true} {
+		j := studioJob{dir: t.TempDir(), remaining: 1 << 20, info: studioSummary{Count: 3}}
+		parts := []string{`{"b64_json":"` + b64 + `"}`, `{"b64_json":"!"}`, `{"b64_json":"` + b64 + `","revised_prompt":"last"}`}
+		raw := `{"data":[` + strings.Join(parts, ",") + "]}"
+		if stream {
+			raw = "data: " + strings.Join(parts, "\n\ndata: ") + "\n\ndata: [DONE]\n"
+		}
+		_, msg := j.consume(context.Background(), strings.NewReader(raw), 200)
+		require.Empty(t, msg)
+		require.Equal(t, 1, j.failedImages)
+		require.Len(t, j.info.Files, 2)
+		require.Equal(t, []string{"", "last"}, j.meta.Revised)
+		require.FileExists(t, filepath.Join(j.dir, "1.png"))
+		require.NoError(t, os.WriteFile(filepath.Join(j.dir, "output.png"), []byte("partial"), 0600))
+		j.checkpoint = studioCheckpoint{Sent: true, AtomicImages: true}
+		j.info.Files = nil
+		require.True(t, j.recoverOutputs())
+		require.Equal(t, []string{"png", "png"}, j.info.Files)
+		require.NoFileExists(t, filepath.Join(j.dir, "output.png"))
+	}
 }
 func testStudioVideo(t *testing.T, h *StudioHandler, r, gateway *gin.Engine, get func(string, string, int) string, imageID string) {
 	r.PATCH("/organize", h.Organize)
@@ -279,7 +313,7 @@ func testStudioVideo(t *testing.T, h *StudioHandler, r, gateway *gin.Engine, get
 	require.NoError(t, err)
 	require.InDelta(t, 0.04, gjson.Get(get("GET", "/billing?ids="+rid, 200), "data."+rid+".saved").Float(), 1e-9)
 	video := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42")
-	var posts atomic.Int32
+	var posts, polls atomic.Int32
 	link := make(chan string, 1)
 	release := make(chan struct{})
 	gateway.POST("/v1/videos/extensions", func(c *gin.Context) {
@@ -287,9 +321,10 @@ func testStudioVideo(t *testing.T, h *StudioHandler, r, gateway *gin.Engine, get
 		data, _ := c.GetRawData()
 		link <- gjson.GetBytes(data, "video.url").String()
 		<-release
-		c.JSON(200, gin.H{"request_id": "video-job", "status": "pending", "progress": 30})
+		c.JSON(200, gin.H{"request_id": "video-job", "status": "pending", "data": gin.H{"url": "/v1/videos/video-job", "progress": 30}})
 	})
 	gateway.GET("/v1/videos/video-job", func(c *gin.Context) {
+		polls.Add(1)
 		c.JSON(200, gin.H{"status": "done", "video": gin.H{"url": "/v1/videos/video-job/content"}})
 	})
 	gateway.GET("/v1/videos/video-job/content", func(c *gin.Context) { c.Data(200, "video/mp4", video) })
@@ -335,5 +370,27 @@ func testStudioVideo(t *testing.T, h *StudioHandler, r, gateway *gin.Engine, get
 	h2.BindImageGateway(gateway, studioFakeKeys{})
 	require.Eventually(t, func() bool { return len(h2.jobs) == 0 }, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, string(video), get("GET", "/s/"+id+"/0", 200))
+	require.EqualValues(t, 2, polls.Load())
+	// Final file exists but the process died before publishing its summary.
+	j.checkpoint.Task = ""
+	require.NoError(t, j.persist())
+	_, err = h.db.Exec(`UPDATE studio_generations SET summary='{"state":"saving","files":[],"count":1}' WHERE id=$1`, id)
+	require.NoError(t, err)
+	h2.recoverQueue()
+	require.Eventually(t, func() bool { return len(h2.jobs) == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, string(video), get("GET", "/s/"+id+"/0", 200))
+	require.EqualValues(t, 2, polls.Load())
+	// A manual resume must poll the original task, not reuse an expired URL.
+	r.POST("/resume/:id", h.ResumeVideo)
+	j.checkpoint.Task = "video-job"
+	j.checkpoint.URL = "https://expired.example/video.mp4"
+	require.NoError(t, j.persist())
+	require.NoError(t, os.Remove(filepath.Join(j.dir, "0.mp4")))
+	_, err = h.db.Exec(`UPDATE studio_generations SET summary='{"state":"failed","files":[],"resumable":true,"count":1}' WHERE id=$1`, id)
+	require.NoError(t, err)
+	get("POST", "/resume/"+id, 202)
+	require.Eventually(t, func() bool { return len(h.jobs) == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, string(video), get("GET", "/s/"+id+"/0", 200))
+	require.EqualValues(t, 3, polls.Load())
 	require.EqualValues(t, 1, posts.Load())
 }

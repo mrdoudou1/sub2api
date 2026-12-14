@@ -58,10 +58,14 @@ export function useChat() {
     pending.value = []
     error.value = ''
   }
-  const reconciling=new Set<string>()
+  const reconciling=new Map<string,Thread | null>()
   async function reconcile(t:Thread){
-    if(disposed || auth.user?.id!==owner || reconciling.has(t.id))return
-    reconciling.add(t.id)
+    if(disposed || auth.user?.id!==owner)return
+    if(reconciling.has(t.id)){
+      reconciling.set(t.id,t)
+      return
+    }
+    reconciling.set(t.id,null)
     try{
       for(const delay of [300,1800,5000,14000]){
         await new Promise(resolve=>setTimeout(resolve,delay))
@@ -77,7 +81,12 @@ export function useChat() {
         }
       }
     }catch{ /* A missing receipt must not be represented as zero savings. */ }
-    finally{reconciling.delete(t.id)}
+    finally{
+      // A new answer may have arrived while the last batch was in flight.
+      const pendingThread=reconciling.get(t.id)
+      reconciling.delete(t.id)
+      if(pendingThread)void reconcile(pendingThread)
+    }
   }
   function open(t?: Thread) {
     if (busy.value) return

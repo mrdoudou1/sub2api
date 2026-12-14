@@ -34,7 +34,7 @@ import (
 // create request. Only an unstarted job or a read by upstream ID can resume.
 type studioCheckpoint struct {
 	Created                                 time.Time
-	Sent                                    bool
+	Sent, AtomicImages                      bool
 	Task, URL, Base, RelayKey, Path, Remote string
 	Headers                                 http.Header
 	Interval, Timeout                       time.Duration
@@ -94,7 +94,7 @@ func (j *studioJob) persist() error {
 	return os.Rename(tmp, filepath.Join(j.dir, "task.bin"))
 }
 func (j *studioJob) prepare(body []byte) error {
-	j.checkpoint = studioCheckpoint{Created: time.Now(), Path: j.path, Base: j.base, Headers: j.headers, Remote: j.remote, Timeout: j.timeout, Interval: j.interval}
+	j.checkpoint = studioCheckpoint{AtomicImages: true, Created: time.Now(), Path: j.path, Base: j.base, Headers: j.headers, Remote: j.remote, Timeout: j.timeout, Interval: j.interval}
 	if j.custom {
 		j.checkpoint.RelayKey = j.key
 	}
@@ -188,6 +188,41 @@ func (j *studioJob) restoreCheckpoint() bool {
 	j.timeout = j.checkpoint.Timeout
 	return j.timeout > 0
 }
+
+// Only numbered files published by atomic rename survived a complete write.
+// A crash after rename but before the final database update needs no upstream call.
+func (j *studioJob) recoverOutputs() bool {
+	tempPrefix := "output."
+	exts := []string{"png", "jpg", "webp", "gif", "svg"}
+	if j.video() {
+		tempPrefix = "download."
+		exts = []string{"mp4", "webm"}
+	} else if !j.checkpoint.AtomicImages {
+		return false // Older image jobs wrote directly to the final filename.
+	}
+	j.info.Files = []string{}
+	for _, ext := range exts {
+		_ = os.Remove(filepath.Join(j.dir, tempPrefix+ext))
+	}
+	for i := 0; i < j.info.Count; i++ {
+		for _, ext := range exts {
+			f, err := os.Stat(filepath.Join(j.dir, strconv.Itoa(i)+"."+ext))
+			if err == nil && f.Mode().IsRegular() && f.Size() > 0 {
+				j.info.Files = append(j.info.Files, ext)
+				break
+			}
+		}
+		if len(j.info.Files) == i {
+			break
+		}
+	}
+	if len(j.info.Files) == 0 {
+		return false
+	}
+	_ = os.Remove(filepath.Join(j.dir, "poster.jpg"))
+	return true
+}
+
 func (j *studioJob) execute(ctx context.Context) string {
 	fail := "任务恢复失败，请先核对用量，未重复提交。"
 	cp := &j.checkpoint
@@ -195,6 +230,9 @@ func (j *studioJob) execute(ctx context.Context) string {
 	raw, e := os.ReadFile(filepath.Join(j.dir, "settings.json"))
 	if e != nil || json.Unmarshal(raw, &j.meta) != nil {
 		return fail
+	}
+	if cp.Sent && j.recoverOutputs() {
+		return ""
 	}
 	j.remaining = studioMaxBytes - int64(len(j.meta.Options))
 	j.custom = j.meta.Custom
@@ -283,15 +321,23 @@ func (j *studioJob) generateVideo(ctx context.Context, body []byte) string {
 			if err != nil {
 				e = err
 			} else if status < 500 && status != 429 || cp.Task == "" {
-				d := gjson.ParseBytes(raw)
+				envelope := gjson.ParseBytes(raw)
+				d := envelope
 				if d.Get("data").IsObject() {
 					d = d.Get("data")
 				}
-				state := strings.ToLower(d.Get("status").String())
-				if state == "" {
-					state = strings.ToLower(d.Get("state").String())
+				field := func(keys ...string) string {
+					for _, obj := range []gjson.Result{d, envelope} {
+						for _, key := range keys {
+							if v := obj.Get(key).String(); v != "" {
+								return v
+							}
+						}
+					}
+					return ""
 				}
-				if status >= 400 || d.Get("error").String() != "" {
+				state := strings.ToLower(field("status", "state"))
+				if status >= 400 || d.Get("error").String() != "" || envelope.Get("error").String() != "" {
 					return studioMessage(string(raw), status)
 				}
 				switch state {
@@ -299,21 +345,17 @@ func (j *studioJob) generateVideo(ctx context.Context, body []byte) string {
 					return "视频生成失败，请检查素材、模型和渠道。"
 				}
 				if cp.Task == "" {
-					for _, key := range []string{"request_id", "task_id", "id", "video.id"} {
-						if v := d.Get(key).String(); v != "" && studioTaskID.MatchString(v) {
-							cp.Task = v
-							break
-						}
+					if id := field("request_id", "task_id", "id", "video.id"); studioTaskID.MatchString(id) {
+						cp.Task = id
 					}
 				}
-				for _, key := range []string{"video.url", "video_url", "url", "output.url", "result.url", "data.0.url"} {
-					if v := d.Get(key).String(); v != "" {
-						cp.URL = v
-						break
-					}
-				}
+				cp.URL = field("video.url", "video_url", "url", "output.url", "result.url", "data.0.url")
 				if cp.URL == "" {
 					cp.URL = videoLink.FindString(d.Get("choices.0.message.content").String())
+				}
+				switch state {
+				case "queued", "pending", "processing", "in_progress", "running", "submitted", "starting", "generating":
+					cp.URL = "" // Some relays include a status URL before the result is ready.
 				}
 				if cp.URL == "" && cp.Task != "" && (state == "done" || state == "completed" || state == "success" || state == "succeeded" || state == "finished") {
 					cp.URL = "/videos/" + cp.Task + "/content"
@@ -324,7 +366,7 @@ func (j *studioJob) generateVideo(ctx context.Context, body []byte) string {
 				if j.persist() != nil {
 					return "任务编号保存失败，请核对用量。"
 				}
-				if n := int(d.Get("progress").Int()); n > j.info.Progress && n <= 100 {
+				if n, _ := strconv.Atoi(field("progress")); n > j.info.Progress && n <= 100 {
 					j.info.Progress = n
 					_ = j.update()
 				}
@@ -359,7 +401,9 @@ func (j *studioJob) downloadVideo(ctx context.Context) error {
 	cp := j.checkpoint
 	var r io.ReadCloser
 	var err error
-	if cp.Task != "" && (!j.custom || cp.URL == "/videos/"+cp.Task+"/content" || cp.URL == j.base+"/videos/"+cp.Task+"/content" || cp.URL == j.base+"/videos/generations/"+cp.Task+"/content") {
+	content := "/videos/" + cp.Task + "/content"
+	base, _ := url.Parse(j.base)
+	if cp.Task != "" && (!j.custom || cp.URL == content || cp.URL == base.Path+content || cp.URL == j.base+content || cp.URL == j.base+"/videos/generations/"+cp.Task+"/content") {
 		var status int
 		r, status, err = j.request(ctx, "/videos/"+cp.Task+"/content", nil)
 		if err == nil && status != 200 {

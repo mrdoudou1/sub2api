@@ -7,6 +7,16 @@ import { relayBase } from './gateway'
 
 const c = { base: 'https://relay.example/v1', key: 'demo', site: false, scope: 'test' }
 describe('chat', () => {
+  it('handles split counters without double counting or rates above 100%',()=>{
+    expect(readUsage({input_tokens:100,cache_read_input_tokens:700,cache_creation_input_tokens:200})).toMatchObject({input:1000,cached:700})
+    expect(readUsage({prompt_cache_miss_tokens:300,prompt_cache_hit_tokens:700})).toMatchObject({input:1000,cached:700})
+    expect(readUsage({prompt_tokens:1000,cache_read_input_tokens:700})).toMatchObject({input:1000,cached:700})
+    const t=createThread(1)
+    const m:Message={role:'assistant',text:'',usage:{input:20,cached:250}}
+    expect(cacheLabel(m)).not.toContain('%')
+    t.messages=[m,{...m,usage:{cached:100}},{...m,usage:{input:1000,cached:700}}]
+    expect(cacheTotals(t)).toMatchObject({rate:'70.0%',hit:1050})
+  })
   it('separates cache states and weights totals by tokens, including paid summaries',()=>{
     const t=createThread(3)
     const m:Message={role:'assistant',text:'',firstRequest:true,usage:{input:120,cached:0},billing:{actual:1,saved:0}}

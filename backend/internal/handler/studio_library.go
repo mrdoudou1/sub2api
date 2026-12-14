@@ -52,6 +52,15 @@ func (h *StudioHandler) ResumeVideo(c *gin.Context) {
 		response.Error(c, 409, "任务已恢复")
 		return
 	}
+	// A previous download link can have expired. Query the same task for a fresh one.
+	if j.checkpoint.Task != "" {
+		j.checkpoint.URL = ""
+	}
+	if j.persist() != nil {
+		_, _ = h.db.ExecContext(ctx, `UPDATE studio_generations SET summary=$3 WHERE id=$1 AND user_id=$2 AND summary->>'state'='queued'`, j.id, uid, string(raw))
+		studioError(c)
+		return
+	}
 	h.enqueue(j)
 	response.Accepted(c, true)
 }

@@ -33,7 +33,9 @@ function phase(row:Work){
 }
 async function loadCategories(){
  if(props.admin)return
- try{const {data}=await apiClient.get<string[]>('/studio/categories');categories.value=Array.isArray(data)?data:[]}catch{error.value='分类加载失败'}
+ try{const {data}=await apiClient.get<string[]>('/studio/categories');categories.value=Array.isArray(data)?data:[]
+   if(!categories.value.includes(category.value))category.value=''
+ }catch{error.value='分类加载失败'}
 }
 async function organize(list:Work[],favorite?:boolean){
  if(props.admin || !list.length || pending.value)return
@@ -43,7 +45,6 @@ async function organize(list:Work[],favorite?:boolean){
  try{
   await apiClient.patch('/studio/organize',{ids:list.map(r=>r.id),category:name,favorite})
   await loadCategories()
-  if(!categories.value.includes(category.value))category.value=''
   await refresh(page.value)
  }catch(e){error.value=errorText(e)}
  finally{pending.value=false}
@@ -75,7 +76,7 @@ async function batch(remove=false){
    }
    checked.value=[]
    if(remove)await refresh(page.value)
- }catch(e){if(remove)await refresh(page.value);error.value='部分操作未完成，'+errorText(e)}
+ }catch(e){if(remove){await loadCategories();await refresh(page.value)}error.value='部分操作未完成，'+errorText(e)}
  finally{pending.value=false}
 }
 async function continueVideo(mode:'extend'|'edit'){
@@ -83,7 +84,8 @@ async function continueVideo(mode:'extend'|'edit'){
  if(!row || props.admin)return
  pending.value=true
  try{
-  const blob=await workFile(false,row.id,0)
+  const blob=viewedFile
+  if(!blob)throw Error('请重新打开视频')
   if(blob.size>128*1024*1024 || row.summary.files[0]!=='mp4')throw Error('请选择 128 MB 以内的 MP4 作品')
   if(row===selected.value){viewer.value?.close();emit('video',new File([blob],'source.mp4',{type:'video/mp4'}),mode)}
  }catch(e){previewError.value=errorText(e)}
@@ -103,7 +105,8 @@ async function useImage(video=false){
   const url=src.value
   pending.value=true
   try {
-    const original=await workFile(false,row.id,index.value)
+    const original=viewedFile
+    if(!original)throw Error('请重新打开图片')
     const reader=new FileReader()
     const data=await new Promise<string>((resolve,reject)=>{
       reader.onload=()=>resolve(String(reader.result))
@@ -133,6 +136,7 @@ const running=(row:Work)=>['queued','running','saving'].includes(row.summary.sta
 const hasResult=(row:Work)=>!running(row) && row.summary.files.length>0
 let listTask:AbortController|undefined
 let viewTask:AbortController|undefined
+let viewedFile:Blob|undefined
 function resetCovers(){
   Object.values(covers.value).forEach(url=>URL.revokeObjectURL(url))
   covers.value={}
@@ -161,7 +165,7 @@ async function refresh(next=1,quiet=false) {
     for(const [id,url] of Object.entries(covers.value)){
       const previous=rows.value.find(r=>r.id===id)
       const updated=data.items.find(r=>r.id===id)
-      if(!quiet || !updated || previous?.summary.state!==updated.summary.state || previous?.summary.preview!==updated.summary.preview){
+      if(!quiet || !updated || previous?.summary.state!==updated.summary.state || previous?.summary.preview!==updated.summary.preview || (previous?.summary.slots?.[0]??0)!==(updated.summary.slots?.[0]??0)){
         URL.revokeObjectURL(url)
         delete covers.value[id]
       }
@@ -185,6 +189,7 @@ function newest(){kind.value='';query.value='';category.value='';favorites.value
 defineExpose({newest})
 function close(){
   viewTask?.abort()
+  viewedFile=undefined
   if(src.value) URL.revokeObjectURL(src.value)
   src.value=''
   selected.value=undefined
@@ -202,9 +207,10 @@ async function view(row:Work,i=0){
     if(!task.signal.aborted)originalImage.value=data.options.images?.[0]||''
   }).catch(()=>{})
   try {
-    const url=await previewURL(await workFile(!!props.admin,row.id,index.value,task.signal,row.summary.slots?.[index.value]??index.value))
+    const blob=await workFile(!!props.admin,row.id,index.value,task.signal,row.summary.slots?.[index.value]??index.value)
+    const url=await previewURL(blob)
     if(task.signal.aborted) URL.revokeObjectURL(url)
-    else src.value=url
+    else {viewedFile=blob;src.value=url}
   } catch(e){if(!task.signal.aborted)previewError.value=errorText(e)}
 }
 async function deleteCurrent(row:Work){
@@ -230,6 +236,7 @@ async function action(row:Work,op:'download'|'delete',i?:number){
     if(op==='download') await downloadWork(!!props.admin,row,i)
     else if(!running(row) && confirm('确定永久删除'+(props.admin?'用户 #'+row.user_id+'（'+row.email+'）的':'')+(row.kind==='video'?'视频':'整组 '+row.summary.files.length+' 张图片')+'及配置？删除后无法恢复。')){
       await apiClient.delete(base+'/'+row.id)
+      await loadCategories()
       await refresh(page.value)
     }
   } catch(e){if(selected.value)previewError.value=errorText(e);else error.value=errorText(e)}

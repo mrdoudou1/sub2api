@@ -47,6 +47,14 @@ export async function request(conn: Connection, path: string, signal: AbortSigna
   return response
 }
 
+export async function listModels(conn: Connection, signal: AbortSignal) {
+  const res = await request(conn, '/models', signal)
+  const json = await res.json()
+  const rows: unknown[] = Array.isArray(json) ? json : json.data || json.models || []
+  return [...new Set(rows.map(row => typeof row === 'string' ? row : (row as {id:string}).id)
+    .filter((id): id is string => !!id && typeof id === 'string'))]
+}
+
 export function isChatModel(id: string) {
   return !/(?:image|video|embedding|embed-|tts|whisper|realtime|moderation|audio|dall-e|sora-|imagine-|rerank)/i.test(id)
 }
@@ -95,12 +103,9 @@ export function useGateway() {
     status.value = ''
     const timer = setTimeout(() => task.abort('timeout'), 20000)
     try {
-      const res = await request(connection(), '/models', task.signal)
-      const json = await res.json()
+      const list = await listModels(connection(), task.signal)
       if (task.signal.aborted) return
-      const rows: unknown[] = Array.isArray(json) ? json : json.data || json.models || []
-      models.value = [...new Set(rows.map(row => typeof row === 'string' ? row : (row as {id:string}).id)
-        .filter((id): id is string => !!id && typeof id === 'string'))]
+      models.value = list
       if (!model.value) model.value = models.value.find(isChatModel) || ''
       status.value = models.value.length ? '已获取 ' + models.value.length + ' 个模型' : '无可用列表，请手动填写模型'
     } catch (e) {

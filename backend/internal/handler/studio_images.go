@@ -54,6 +54,7 @@ type studioJob struct {
 	}
 	info              studioSummary
 	remaining         int64
+	failedImages      int
 	timeout, interval time.Duration
 }
 
@@ -78,8 +79,7 @@ func (h *StudioHandler) SubmitImages(c *gin.Context) {
 	select {
 	case h.slots <- struct{}{}:
 		defer func() { <-h.slots }()
-	default:
-		response.Error(c, 429, "正在上传其他任务，请稍后再试")
+	case <-c.Request.Context().Done():
 		return
 	}
 	started := false
@@ -270,7 +270,9 @@ func (j *studioJob) run() {
 		j.info.Elapsed = max(1, int(time.Since(start).Seconds()))
 		j.meta.Elapsed = j.info.Elapsed
 		if len(j.info.Files) > 0 {
-			if len(j.info.Files) < j.info.Count && message == "" {
+			if j.failedImages > 0 {
+				message = fmt.Sprintf("已保存 %d / %d 张，部分图片保存失败，请核对用量后再重试。", len(j.info.Files), j.info.Count)
+			} else if len(j.info.Files) < j.info.Count && message == "" {
 				message = fmt.Sprintf("已保存 %d / %d 张，部分图片未返回。", len(j.info.Files), j.info.Count)
 			}
 			j.info.State = "done"
@@ -389,6 +391,9 @@ func (j *studioJob) generate(ctx context.Context, body []byte) string {
 			defer stop()
 			return j.consume(ctx, reader, status)
 		}()
+		if j.failedImages > 0 && len(j.info.Files) == 0 {
+			return "图片保存失败，请先核对用量，避免重复计费。"
+		}
 		if len(j.info.Files) > 0 || msg != "" {
 			return msg
 		}
@@ -444,9 +449,9 @@ func studioMessage(raw string, status int) string {
 		return "上游未接受本次请求，请检查模型、参考图和生成参数。"
 	}
 	if status >= 400 {
-		return "生图渠道返回错误（HTTP " + strconv.Itoa(status) + "），请稍后重试。"
+		return "生成渠道返回错误（HTTP " + strconv.Itoa(status) + "），请稍后重试。"
 	}
-	return "生图失败，请检查模型、素材和渠道设置。"
+	return "生成失败，请检查模型、素材和渠道设置。"
 }
 
 func (j *studioJob) consume(ctx context.Context, src io.Reader, status int) (string, string) {
@@ -466,7 +471,7 @@ func (j *studioJob) consume(ctx context.Context, src io.Reader, status int) (str
 				break
 			}
 			_, msg := j.event(ctx, line, status)
-			if msg != "" || len(j.info.Files) >= j.info.Count {
+			if msg != "" || len(j.info.Files)+j.failedImages >= j.info.Count {
 				return "", msg
 			}
 		} else if !stream {
@@ -513,11 +518,11 @@ func (j *studioJob) event(ctx context.Context, raw string, status int) (string, 
 		j.phase("saving")
 	}
 	for _, item := range items {
-		if len(j.info.Files) >= j.info.Count {
+		if len(j.info.Files)+j.failedImages >= j.info.Count {
 			break
 		}
 		if err := j.store(ctx, item); err != nil {
-			return "", "图片保存失败，请先核对用量，避免重复计费。"
+			j.failedImages++
 		}
 	}
 	if len(items) == 0 && (!d.IsObject() || d.Get("message").Exists() && !d.Get("status").Exists()) {
@@ -570,8 +575,13 @@ func (j *studioJob) store(ctx context.Context, item gjson.Result) error {
 		defer remote.Close()
 		src = remote
 	}
-	ext, n, err := writeStudioFile(j.dir, strconv.Itoa(len(j.info.Files)), src, j.remaining, false)
+	ext, n, err := writeStudioFile(j.dir, "output", src, j.remaining, false)
 	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(j.dir, "output."+ext)
+	if err = os.Rename(tmp, filepath.Join(j.dir, strconv.Itoa(len(j.info.Files))+"."+ext)); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	j.remaining -= n

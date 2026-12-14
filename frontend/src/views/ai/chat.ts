@@ -97,8 +97,15 @@ export async function payload(t: Thread, conn: Connection, messages: Message[]) 
 export function readUsage(u: Record<string, unknown>): Usage {
   const d = (u.prompt_tokens_details ?? u.input_tokens_details) as Record<string, unknown> | undefined
   const count = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : undefined
-  return { input: count(u.prompt_tokens ?? u.input_tokens), output: count(u.completion_tokens ?? u.output_tokens),
-    cached: count(d?.cached_tokens ?? u.cached_tokens ?? u.cache_read_input_tokens ?? u.prompt_cache_hit_tokens) }
+  const cached = count(d?.cached_tokens ?? u.cached_tokens ?? u.cache_read_input_tokens ?? u.prompt_cache_hit_tokens)
+  let input = count(u.prompt_tokens ?? u.input_tokens)
+  // Separate read/write counters exclude cached tokens from the ordinary input count.
+  if (input != null && u.prompt_tokens == null && d?.cached_tokens == null && u.cached_tokens == null && count(u.cache_read_input_tokens) != null) {
+    input += (cached ?? 0) + (count(u.cache_creation_input_tokens) ?? 0)
+  }
+  const miss = count(u.prompt_cache_miss_tokens)
+  if (input == null && cached != null && miss != null) input = cached + miss
+  return { input, output: count(u.completion_tokens ?? u.output_tokens), cached }
 }
 
 // Buffer complete SSE records, including split UTF-8 characters and CRLF boundaries.
@@ -195,15 +202,21 @@ export function cacheLabel(m:Message,first=false){
   const label=m.firstRequest??first?'首次请求 · ':''
   if(usage?.cached==null)return label+'上游未返回缓存数据'
   if(!usage.cached)return label+'未命中 · 0 tokens'
-  return label+'缓存 '+usage.cached+' tokens'+(usage.input?' · '+(100*usage.cached/usage.input).toFixed(1)+'%':'')
+  return label+'缓存 '+usage.cached+' tokens'+(usage.input && usage.cached<=usage.input?' · '+(100*usage.cached/usage.input).toFixed(1)+'%':'')
 }
 export function cacheTotals(t:Thread){
-  let input=0,hit=0,saved=0,known=0,unknown=0
+  let input=0,hit=0,measuredHit=0,saved=0,known=0,unknown=0
   for(const m of [...t.messages,...(t.extraUsage||[])]){
     if(m.role!=='assistant' || (!m.usage && !m.requestId))continue
-    if(m.usage?.input && m.usage.cached!=null){input+=m.usage.input;hit+=m.usage.cached}
+    if(m.usage?.cached!=null){
+      hit+=m.usage.cached
+      if(m.usage.input && m.usage.cached<=m.usage.input){
+        input+=m.usage.input
+        measuredHit+=m.usage.cached
+      }
+    }
     if(m.billing?.saved!=null){saved+=m.billing.saved;known++}
     else unknown++
   }
-  return {rate:input?(100*hit/input).toFixed(1)+'%':'—',saved,known,unknown,hit}
+  return {rate:input?(100*measuredHit/input).toFixed(1)+'%':'—',saved,known,unknown,hit}
 }
