@@ -104,6 +104,20 @@ describe('chat', () => {
       expect((await payload(t,c,input)).stream).toBe(true)
     } finally { vi.unstubAllGlobals() }
   })
+  it('displays a Responses refusal delivered only in the final snapshot', async () => {
+    const response = { output: [{ type: 'message', content: [{ type: 'refusal', refusal: '无法处理这个请求' }] }],
+      usage: { input_tokens: 123, input_tokens_details: { cached_tokens: 0 } } }
+    const event = { type: 'response.completed', response }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('data: ' + JSON.stringify(event) + '\n\n', {
+      headers: { 'Content-Type': 'text/event-stream' }
+    })))
+    try {
+      const answer: Message = { role: 'assistant', text: '' }
+      await complete(createThread(1), c, [{ role: 'user', text: 'hello' }], new AbortController().signal, answer, () => {})
+      expect(answer.text).toBe('无法处理这个请求')
+      expect(answer.usage).toMatchObject({ input: 123, cached: 0 })
+    } finally { vi.unstubAllGlobals() }
+  })
   it('ends a stalled response and never retries a paid request automatically', async () => {
     vi.useFakeTimers()
     const mock = vi.fn((_url,init)=>new Promise((_,reject)=>init.signal.addEventListener('abort',()=>reject(Error('abort')))))

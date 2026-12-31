@@ -167,12 +167,14 @@ export async function complete(t: Thread, conn: Connection, messages: Message[],
       if (typeof data?.refusal === 'string') answer.text += data.refusal
       if (!answer.text && typeof p.output_text === 'string') answer.text = p.output_text
       if (!answer.text && p.type === 'response.output_text.done' && typeof p.text === 'string') answer.text = p.text
+      if (!answer.text && p.type === 'response.refusal.done' && typeof p.refusal === 'string') answer.text = p.refusal
       if (typeof data?.reasoning_content === 'string') answer.thought = (answer.thought || '') + data.reasoning_content
       if (p.type === 'response.output_text.delta' || p.type === 'response.refusal.delta') answer.text += p.delta || ''
       if (p.type === 'response.reasoning_summary_text.delta') answer.thought = (answer.thought || '') + (p.delta || '')
       const result = p.response || p
       if (!answer.text && Array.isArray(result.output)) {
-        answer.text = result.output.flatMap((i: {content?: unknown[]}) => i.content || []).map((i: {text?: string}) => i.text || '').join('')
+        answer.text = result.output.flatMap((item: { content?: unknown[] }) => item.content || [])
+          .map((part: { text?: string; refusal?: string }) => part.text || part.refusal || '').join('')
       }
       if (result.usage) {
         const u = readUsage(result.usage)

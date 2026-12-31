@@ -247,7 +247,17 @@ export function useChat() {
       clock = setInterval(() => { elapsed.value = Math.floor((performance.now()-start)/1000) },1000)
       save(t)
       try {
-        await complete(t,conn,input,task.signal,answer,() => scroll())
+        let nextCheckpoint = start
+        let savedTextLength = 0
+        await complete(t,conn,input,task.signal,answer,() => {
+          const now = performance.now()
+          if (!disposed && auth.user?.id === owner && answer.text.length !== savedTextLength && now >= nextCheckpoint) {
+            savedTextLength = answer.text.length
+            nextCheckpoint = now + 5000
+            save(t)
+          }
+          scroll()
+        })
         answer.interrupted = false
       } finally {
         clearInterval(clock)

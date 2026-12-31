@@ -106,6 +106,7 @@ function enter(e: KeyboardEvent) {
                 <details v-if="m.thought" class="my-2 rounded-lg bg-gray-500/5 p-3"><summary class="cursor-pointer">思考过程</summary><div class="whitespace-pre-wrap [overflow-wrap:anywhere]">{{ m.thought }}</div></details>
                 <div v-if="sending && i===thread.messages.length-1" class="whitespace-pre-wrap leading-7 [overflow-wrap:anywhere]">{{ m.text || waiting }}</div>
                 <AnswerText v-else-if="m.text" :text="m.text"/>
+                <p v-if="m.interrupted && m.elapsed===undefined && !(sending && i===thread.messages.length-1)" class="mt-2 text-xs text-amber-600">未完成</p>
                 <div v-if="m.elapsed!==undefined" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
                   <span v-if="m.interrupted" class="text-amber-600">未完成</span>
                   <span>输入 {{ m.usage?.input ?? '—' }} · 输出 {{ m.usage?.output ?? '—' }} tokens</span>
